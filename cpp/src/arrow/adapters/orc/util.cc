@@ -204,6 +204,9 @@ Status AppendTimestampBatch(liborc::ColumnVectorBatch* column_vector_batch,
   const int64_t* seconds = batch->data.data() + offset;
   const int64_t* nanos = batch->nanoseconds.data() + offset;
 
+  // Firebolt Start
+  // The Arrow timestamp has a resolution of microseconds (see GetArrowType), so the ORC
+  // nanoseconds are truncated to microseconds.
   const bool has_nulls = batch->hasNulls;
   RETURN_NOT_OK(builder->Reserve(length));
   for (int64_t i = 0; i < length; i++) {
@@ -211,18 +214,17 @@ Status AppendTimestampBatch(liborc::ColumnVectorBatch* column_vector_batch,
       builder->UnsafeAppendNull();
       continue;
     }
-    // A timestamp past ~year 2262 does not fit in int64 nanoseconds; computing
-    // it with a bare `seconds * kOneSecondNanos` is signed overflow.
     int64_t value;
     if (ARROW_PREDICT_FALSE(
-            internal::MultiplyWithOverflow(seconds[i], kOneSecondNanos, &value) ||
-            internal::AddWithOverflow(value, nanos[i], &value))) {
+            internal::MultiplyWithOverflow(seconds[i], kOneSecondMicros, &value) ||
+            internal::AddWithOverflow(value, nanos[i] / kOneMicroNanos, &value))) {
       return Status::Invalid("ORC timestamp (", seconds[i], "s + ", nanos[i],
-                             "ns) is out of range for nanosecond resolution");
+                             "ns) is out of range for microsecond resolution");
     }
     builder->UnsafeAppend(value);
   }
   return Status::OK();
+  // Firebolt End
 }
 
 template <class BuilderType>
@@ -1127,11 +1129,25 @@ Result<std::shared_ptr<DataType>> GetArrowType(const liborc::Type* type) {
       // reader timezone to UTC to avoid any conversion so users can get the same values
       // as written. To get rid of this burden, TIMESTAMP_INSTANT type is always preferred
       // over TIMESTAMP type.
-      return timestamp(TimeUnit::NANO);
+
+      // Firebolt Start
+      // ORC stores timestamps in up to 128 bits with a resolution of nanoseconds. Arrow
+      // originally mapped that to its 64-bit timestamp type with a resolution of
+      // nanoseconds. An unfortunate consequence was that Arrow only supported the range
+      // between 1677-09-21 00:12:43 and 2262-04-11 23:47:16, which was less than the
+      // range supported by ORC and Firebolt. As Firebolt only supports a resolution of
+      // microseconds, we switched to Arrow's 64-bit timestamp type with microseconds
+      // resolution. Now, we can support the same range as Firebolt's timestamp type.
+      return timestamp(TimeUnit::MICRO);
+      // Firebolt End
     case liborc::TIMESTAMP_INSTANT:
       // Values of TIMESTAMP_INSTANT type are stored in the UTC timezone in the ORC file.
       // Both read and write use the UTC timezone without any conversion.
-      return timestamp(TimeUnit::NANO, "UTC");
+
+      // Firebolt Start
+      // Changed from NANO to MICRO here as well, see above
+      return timestamp(TimeUnit::MICRO, "UTC");
+      // Firebolt End
     case liborc::DATE:
       return date32();
     case liborc::DECIMAL: {
