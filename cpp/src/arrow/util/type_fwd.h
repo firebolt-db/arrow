@@ -64,6 +64,7 @@ class AsyncTaskScheduler;
 class Compressor;
 class Decompressor;
 class Codec;
+class CordedCodec;
 class Uri;
 }  // namespace util
 
