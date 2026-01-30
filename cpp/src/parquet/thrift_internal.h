@@ -629,14 +629,10 @@ class ThriftDeserializer {
          << ", which overflows uint32\n";
       throw ParquetException(ss.str());
     }
-#if PARQUET_THRIFT_VERSION_MAJOR > 0 || PARQUET_THRIFT_VERSION_MINOR >= 14
     auto conf = std::make_shared<apache::thrift::TConfiguration>();
     conf->setMaxMessageSize(std::numeric_limits<int>::max());
     return std::make_shared<ThriftBuffer>(buf, static_cast<uint32_t>(len),
                                           ThriftBuffer::OBSERVE, conf);
-#else
-    return std::make_shared<ThriftBuffer>(buf, static_cast<uint32_t>(len));
-#endif
   }
 
   template <class T>
