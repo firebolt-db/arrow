@@ -276,6 +276,10 @@ set(PARQUET_SRCS ${PARQUET_SRCS}
     "${THRIFT_DIR}/src/thrift/transport/TTransportException.cpp"
     "${THRIFT_DIR}/src/thrift/transport/TBufferTransports.cpp")
 include_directories(${THRIFT_DIR}/src)
+# The vendored Thrift includes Boost headers. Upstream gets their include path
+# from the thrift::thrift target, which this build does not have.
+include_directories(SYSTEM
+                    $<TARGET_PROPERTY:Boost::headers,INTERFACE_INCLUDE_DIRECTORIES>)
 # === end thrift
 
 if(ARROW_WITH_OPENTELEMETRY)

@@ -743,7 +743,6 @@ TEST(TestFileReader, SchemaDepthLimit) {
           ::testing::HasSubstr("Parquet schema too deeply nested")));
 }
 
-class TestLocalFile : public ::testing::Test {
 class TestLocalFile : public ::testing::TestWithParam<int64_t /* slice_size */> {
  public:
   void SetUp() {
