@@ -68,9 +68,13 @@ constexpr int32_t kDefaultThriftStringSizeLimit = 100 * 1000 * 1000;
 // kDefaultStringSizeLimit.
 constexpr int32_t kDefaultThriftContainerSizeLimit = 1000 * 1000;
 
-// Maximum schema nesting depth. This default value is conservatively small as
-// some systems may not set a very large stack size.
-constexpr int32_t kDefaultSchemaDepthLimit = 100;
+// Maximum schema nesting depth.
+// Firebolt: upstream's default is 100. We accept a leaf up to 256 levels below the schema
+// root, as this fork did before upstream had a limit. 256 is the nesting limit of Firebolt's
+// own types and of this fork's other recursion limits (Array::Validate, the JSON parser).
+// schema::Unflatten counts the root as depth 1 and refuses a group at this depth or deeper,
+// so 257 allows the root and 255 groups below it, with the leaf as level 256.
+constexpr int32_t kDefaultSchemaDepthLimit = 257;
 
 // PARQUET-978: Minimize footer reads by reading 64 KB from the end of the file
 constexpr int64_t kDefaultFooterReadSize = 64 * 1024;
