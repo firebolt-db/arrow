@@ -20,7 +20,7 @@
 # Firebolt's fork of Apache Arrow
 
 This repository is Firebolt's fork of [Apache Arrow](https://arrow.apache.org),
-currently based on the `apache-arrow-20.0.0` tag. Only the `cpp/` subtree is
+currently based on the `apache-arrow-26.0.1` tag. Only the `cpp/` subtree is
 consumed downstream (by Firebolt's query engine); the other language bindings
 and ecosystem files are left in place but are neither built nor maintained here.
 
@@ -30,10 +30,11 @@ Firebolt's execution model.
 
 ## Relationship to upstream
 
-- Base: `apache-arrow-20.0.0`.
+- Base: `apache-arrow-26.0.1`, on the branch `release-26.0.1`. Each upstream
+  version that the fork moved to has its own `release-<version>` branch.
 - Branching model: we track upstream release tags and carry Firebolt patches on
-  top. When bumping to a new upstream version, rebase (or re-cherry-pick) this
-  set of changes.
+  top. When bumping to a new upstream version, re-cherry-pick this set of
+  changes (see "Moving to a new upstream release" below).
 - Only `cpp/` is compiled and shipped. Changes outside of `cpp/` (e.g. CI
   configuration) exist only to keep this repository's own CI working.
 
@@ -120,8 +121,11 @@ previously used a public mirror we couldn't push to. Now:
 - `thrift_internal.h` always uses `TConfiguration` to lift size limits, since we
   no longer have a generated `thrift/config.h`.
 - Additional cleanup of vendored Thrift: dropped `TVirtualProtocol` (unused
-  fallback class), dropped unused network transports, dropped the
-  recursion-depth tracker.
+  fallback class) and unused network transports.
+- The recursion-depth trackers (`TInputRecursionTracker`,
+  `TOutputRecursionTracker`) work as in upstream Thrift: the generated Parquet
+  code and `skip()` throw `DEPTH_LIMIT` on input that nests too deep, before
+  the stack overflows.
 
 ## Memory management
 
@@ -169,8 +173,6 @@ TSAN caught the race.
   (`cpp/src/arrow/adapters/orc/util.cc`, `adapter_test.cc`). Our engine's
   native timestamp type is microseconds; nanos widened unnecessarily and
   tripped range checks on valid values.
-- Fix NULL-timestamp conversion: the previous code touched the value even
-  when the row was null.
 
 ## Build / CI
 
@@ -187,7 +189,7 @@ compilable and its CI green.
 
 ## Navigating the fork
 
-- `git log apache-arrow-20.0.0..HEAD -- cpp/` is the authoritative list of
+- `git log apache-arrow-26.0.1..HEAD -- cpp/` is the authoritative list of
   Firebolt's changes.
 - The largest single change is the corded-buffer work.  Read
   `cpp/src/arrow/corded_buffer.h` first, then the Parquet-side integration in
@@ -195,6 +197,33 @@ compilable and its CI green.
 - The fast-metadata work. Start at
   `ReaderProperties::set_firebolt_columns_filter` and follow the filter into
   `cpp/src/generated/parquet_types.tcc`.
+
+## Moving to a new upstream release
+
+1. Fetch the upstream tag and start a branch from it:
+   `git fetch https://github.com/apache/arrow.git tag apache-arrow-<new>` and
+   `git checkout -b release-<new> apache-arrow-<new>`.
+2. Cherry-pick the fork's commits in order:
+   `git cherry-pick apache-arrow-<old>..origin/release-<old>`.
+   - CI commits: keep only `cpp.yml` (trimmed) and `pr.yml` in
+     `.github/workflows/`, and delete every workflow that upstream added.
+   - Skip a commit that upstream has taken over (`git cherry-pick --skip`).
+     Some commit messages say which upstream version makes them obsolete.
+   - `cpp/src/generated/parquet_types.{h,tcc}` is generated code with manual
+     edits for the fast metadata reader. Take the upstream side of a conflict
+     and re-apply the edit that is marked with "Firebolt".
+3. Update the submodules (`git submodule update --init testing
+   cpp/submodules/parquet-testing`), then build with tests and run them:
+   `-DARROW_BUILD_TESTS=ON -DARROW_PARQUET=ON -DARROW_ORC=ON -DARROW_JSON=ON
+   -DARROW_CSV=ON -DARROW_COMPUTE=ON` plus the compression codecs.
+   `-DARROW_DEPENDENCY_SOURCE=BUNDLED` works without system packages.
+4. Update this README (base version, patches that were dropped) and push the
+   branch. CI runs on every `release-*` branch.
+5. In the query engine, check `git diff --name-status --diff-filter=ADR
+   <old>..<new> -- cpp/src` for sources that were added, removed or renamed
+   (its CMake and Bazel builds list the sources by hand), and
+   `cpp/thirdparty/versions.txt` for dependencies that are new or need a newer
+   version.
 
 ## License
 
