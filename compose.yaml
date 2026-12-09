@@ -300,6 +300,9 @@ services:
       ARROW_EXTRA_ERROR_CONTEXT: "ON"
       ARROW_MIMALLOC: "ON"
       BUILD_DOCS_PYTHON: "ON"
+      # Firebolt: conda-forge installs simdjson 5, with which upstream's test
+      # TestConvertArrowSchema.ParquetGeoArrowCrsLonLat fails. The bundled 4.x passes.
+      simdjson_SOURCE: "BUNDLED"
     volumes: &conda-volumes
       - .:/arrow:delegated
       - ${DOCKER_VOLUME_PREFIX}conda-ccache:/ccache:delegated
