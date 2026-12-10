@@ -173,7 +173,7 @@ class ARROW_EXPORT [[nodiscard]] Status : public util::EqualityComparable<Status
   // AND the statuses.
   inline Status operator&(const Status& s) const noexcept;
   inline Status operator&(Status&& s) const noexcept;
-  inline Status& operator&=(const Status& s) noexcept;
+  inline Status& operator&=(const Status& s);
   inline Status& operator&=(Status&& s) noexcept;
 
   /// Return a success status
@@ -483,7 +483,7 @@ Status Status::operator&(Status&& s) const noexcept {
   }
 }
 
-Status& Status::operator&=(const Status& s) noexcept {
+Status& Status::operator&=(const Status& s) {
   if (ok() && !s.ok()) {
     CopyFrom(s);
   }

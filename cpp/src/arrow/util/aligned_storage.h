@@ -49,7 +49,7 @@ class AlignedStorage {
   }
 
   template <typename... A>
-  void construct(A&&... args) noexcept {
+  void construct(A&&... args) {
     new (&data_) T(std::forward<A>(args)...);
   }
 
