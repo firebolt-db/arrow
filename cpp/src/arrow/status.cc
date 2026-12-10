@@ -33,18 +33,17 @@ Status::Status(StatusCode code, std::string msg, std::shared_ptr<StatusDetail> d
 }
 
 void Status::CopyFrom(const Status& s) {
+  // Copy before deleting: if the copy throws, *this keeps its own state.
+  State* new_state = nullptr;
+  if (s.state_ != nullptr) {
+    new_state = s.state_->is_constant ? s.state_ : new State(*s.state_);
+  }
   if (ARROW_PREDICT_FALSE(state_ != NULL)) {
     if (!state_->is_constant) {
       DeleteState();
     }
   }
-  if (s.state_ == nullptr) {
-    state_ = nullptr;
-  } else if (s.state_->is_constant) {
-    state_ = s.state_;
-  } else {
-    state_ = new State(*s.state_);
-  }
+  state_ = new_state;
 }
 
 std::string Status::CodeAsString() const {

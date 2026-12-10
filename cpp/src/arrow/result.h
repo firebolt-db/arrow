@@ -128,7 +128,7 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
   /// convenience.
   ///
   /// \param status The non-OK Status object to initialize to.
-  Result(const Status& status) noexcept  // NOLINT(runtime/explicit)
+  Result(const Status& status)  // NOLINT(runtime/explicit)
       : status_(status) {
     if (ARROW_PREDICT_FALSE(status.ok())) {
       internal::DieWithMessage(std::string("Constructed with a non-error status: ") +
@@ -161,7 +161,7 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
                 !std::is_same<typename std::remove_reference<
                                   typename std::remove_cv<U>::type>::type,
                               Status>::value>::type>
-  Result(U&& value) noexcept {  // NOLINT(runtime/explicit)
+  Result(U&& value) {  // NOLINT(runtime/explicit)
     ConstructValue(std::forward<U>(value));
   }
 
@@ -190,7 +190,7 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
   /// object results in a compilation error.
   ///
   /// \param other The value to copy from.
-  Result(const Result& other) noexcept : status_(other.status_) {
+  Result(const Result& other) : status_(other.status_) {
     if (ARROW_PREDICT_TRUE(status_.ok())) {
       ConstructValue(other.ValueUnsafe());
     }
@@ -205,7 +205,7 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
   template <typename U, typename E = typename std::enable_if<
                             std::is_constructible<T, const U&>::value &&
                             std::is_convertible<U, T>::value>::type>
-  Result(const Result<U>& other) noexcept : status_(other.status_) {
+  Result(const Result<U>& other) : status_(other.status_) {
     if (ARROW_PREDICT_TRUE(status_.ok())) {
       ConstructValue(other.ValueUnsafe());
     }
@@ -214,16 +214,20 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
   /// Copy-assignment operator.
   ///
   /// \param other The Result object to copy.
-  Result& operator=(const Result& other) noexcept {
+  Result& operator=(const Result& other) {
     // Check for self-assignment.
     if (ARROW_PREDICT_FALSE(this == &other)) {
       return *this;
     }
     Destroy();
-    status_ = other.status_;
-    if (ARROW_PREDICT_TRUE(status_.ok())) {
+    // Until the copy succeeds, *this holds no value and must not look ok, or a throwing
+    // copy would leave the destructor a value to destroy. The status is a constant, so
+    // setting it does not allocate.
+    status_ = internal::UninitializedResult();
+    if (ARROW_PREDICT_TRUE(other.status_.ok())) {
       ConstructValue(other.ValueUnsafe());
     }
+    status_ = other.status_;
     return *this;
   }
 
@@ -452,7 +456,7 @@ class [[nodiscard]] Result : public util::EqualityComparable<Result<T>> {
   internal::AlignedStorage<T> storage_;
 
   template <typename U>
-  void ConstructValue(U&& u) noexcept {
+  void ConstructValue(U&& u) {
     storage_.construct(std::forward<U>(u));
   }
 
