@@ -1045,6 +1045,65 @@ TEST_F(TestValuesWriterInt32Type, PagesSplitWithListAlignedWrites) {
   ASSERT_EQ(values_out_, values_);
 }
 
+// Writing a whole page at once can encode a uniform level or dictionary index as
+// one run. Splitting the same input across calls exercises the regular encoders.
+TEST(TestColumnWriter, UniformPagesMatchSplitWrites) {
+  constexpr int64_t kPageRows = 32;
+  auto schema = std::static_pointer_cast<GroupNode>(GroupNode::Make(
+      "root", Repetition::REQUIRED,
+      {GroupNode::Make(
+          "parent", Repetition::OPTIONAL,
+          {PrimitiveNode::Make("value", Repetition::OPTIONAL, Type::BYTE_ARRAY)})}));
+
+  std::vector<int16_t> levels;
+  std::vector<ByteArray> values;
+  // Reuse the first dictionary entry, then introduce a second one at a page boundary.
+  for (std::string_view names : {"", "", "new names"}) {
+    levels.insert(levels.end(), kPageRows, 2);
+    values.insert(values.end(), kPageRows, ByteArray(names));
+  }
+  levels.insert(levels.end(), kPageRows, 1);  // Parent present, field absent.
+  levels.insert(levels.end(), kPageRows, 0);  // Parent absent.
+  // End with a mixed page and a short tail.
+  for (int i = 0; i < kPageRows + 3; ++i) {
+    levels.push_back(static_cast<int16_t>(i % 3));
+    if (levels.back() == 2) values.emplace_back(i % 2 ? "another" : "value");
+  }
+
+  for (auto version : {ParquetDataPageVersion::V1, ParquetDataPageVersion::V2}) {
+    for (bool use_dictionary : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "version=" << static_cast<int>(version)
+                                        << " dictionary=" << use_dictionary);
+      WriterProperties::Builder builder;
+      builder.data_page_version(version)
+          ->max_rows_per_page(kPageRows)
+          ->write_batch_size(kPageRows)
+          ->enable_write_page_index()
+          ->enable_page_checksum();
+      if (!use_dictionary) builder.disable_dictionary();
+      auto properties = builder.build();
+      auto write = [&](int64_t batch_size) {
+        auto sink = CreateOutputStream();
+        auto file = ParquetFileWriter::Open(sink, schema, properties);
+        auto* writer =
+            static_cast<ByteArrayWriter*>(file->AppendRowGroup()->NextColumn());
+        int64_t value_offset = 0;
+        const auto rows = static_cast<int64_t>(levels.size());
+        for (int64_t row = 0; row < rows; row += batch_size) {
+          value_offset +=
+              writer->WriteBatch(std::min(batch_size, rows - row), levels.data() + row,
+                                 nullptr, values.data() + value_offset);
+        }
+        EXPECT_EQ(static_cast<int64_t>(values.size()), value_offset);
+        file->Close();
+        return sink->Finish().ValueOrDie();
+      };
+      auto expected = write(kPageRows / 2);
+      ASSERT_TRUE(write(kPageRows)->Equals(*expected));
+    }
+  }
+}
+
 // Test writing a dictionary encoded page where the number of
 // bits is greater than max int32.
 // For https://github.com/apache/arrow/issues/47973
