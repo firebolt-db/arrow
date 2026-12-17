@@ -22,6 +22,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -740,6 +741,59 @@ const std::shared_ptr<WriterProperties>& default_writer_properties() {
   return default_writer_properties;
 }
 
+namespace {
+
+// A complete non-repeated page may have one definition level, one dictionary
+// index, or both. The normal page builder still writes sizes, statistics and offsets.
+struct UniformPage {
+  int16_t definition_level;
+  int repeated_index = -1;
+  int index_bit_width = 0;
+
+  static bool HasOneBinaryValue(const ByteArray* values, int64_t count) {
+    const auto first = ::arrow::util::SafeLoad(values);
+    for (int64_t i = 1; i < count; ++i) {
+      if (::arrow::util::SafeLoad(values + i) != first) return false;
+    }
+    return true;
+  }
+
+  // A repeated run is a varint (number of entries << 1) and the little-endian value.
+  // Leave room for the V1 level length or the dictionary-index bit width.
+  static int WriteRun(int64_t count, uint32_t value, int width, int prefix,
+                      ResizableBuffer* out) {
+    const int value_bytes = static_cast<int>(bit_util::BytesForBits(width));
+    PARQUET_THROW_NOT_OK(out->Resize(prefix + 5 + value_bytes, false));
+    BitWriter bits(out->mutable_data() + prefix, 5 + value_bytes);
+    const bool encoded = bits.PutVlqInt(static_cast<uint32_t>(count) * 2U) &&
+                         bits.PutAligned(value, value_bytes);
+    DCHECK(encoded);
+    const int size = bits.bytes_written();
+    PARQUET_THROW_NOT_OK(out->Resize(prefix + size, false));
+    return size;
+  }
+
+  int WriteLevels(int64_t count, int16_t max_level, bool v1, ResizableBuffer* out) const {
+    const int prefix = v1 ? sizeof(int32_t) : 0;
+    const int32_t size =
+        WriteRun(count, definition_level, bit_util::Log2(max_level + 1), prefix, out);
+    if (v1) {
+      const auto length = bit_util::ToLittleEndian(size);
+      std::memcpy(out->mutable_data(), &length, sizeof(length));
+    }
+    return prefix + size;
+  }
+
+  std::shared_ptr<Buffer> WriteIndices(int64_t count, MemoryPool* pool) const {
+    auto out = AllocateBuffer(pool, 0);
+    WriteRun(count, repeated_index, index_bit_width, 1, out.get());
+    out->mutable_data()[0] = static_cast<uint8_t>(index_bit_width);
+    return out;
+  }
+};
+
+}  // namespace
+
 class ColumnWriterImpl {
  public:
   ColumnWriterImpl(ColumnChunkMetaDataBuilder* metadata,
@@ -809,7 +863,7 @@ class ColumnWriterImpl {
 
   // Adds Data Pages to an in memory buffer in dictionary encoding mode
   // Serializes the Data Pages in other encoding modes
-  void AddDataPage();
+  void AddDataPage(const UniformPage* uniform = nullptr);
 
   void BuildDataPageV1(int64_t definition_levels_rle_size,
                        int64_t repetition_levels_rle_size, int64_t uncompressed_size,
@@ -962,17 +1016,26 @@ int64_t ColumnWriterImpl::RleEncodeLevels(const void* src_buffer,
   return level_encoder_.len() + prefix_size;
 }
 
-void ColumnWriterImpl::AddDataPage() {
+void ColumnWriterImpl::AddDataPage(const UniformPage* uniform) {
   int64_t definition_levels_rle_size = 0;
   int64_t repetition_levels_rle_size = 0;
 
   std::shared_ptr<Buffer> values = GetValuesBuffer();
+  if (uniform && uniform->repeated_index >= 0) {
+    // Flushing above consumed the one index used to register the dictionary value.
+    values = uniform->WriteIndices(num_buffered_values_, allocator_);
+  }
   bool is_v1_data_page = properties_->data_page_version() == ParquetDataPageVersion::V1;
 
   if (descr_->max_definition_level() > 0) {
-    definition_levels_rle_size = RleEncodeLevels(
-        definition_levels_sink_.data(), definition_levels_rle_.get(),
-        descr_->max_definition_level(), /*include_length_prefix=*/is_v1_data_page);
+    definition_levels_rle_size =
+        uniform
+            ? uniform->WriteLevels(num_buffered_values_, descr_->max_definition_level(),
+                                   is_v1_data_page, definition_levels_rle_.get())
+            : RleEncodeLevels(definition_levels_sink_.data(),
+                              definition_levels_rle_.get(),
+                              descr_->max_definition_level(),
+                              /*include_length_prefix=*/is_v1_data_page);
   }
 
   if (descr_->max_repetition_level() > 0) {
@@ -1337,8 +1400,73 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     return WriteBatchInternal(num_values, def_levels, rep_levels, values);
   }
 
+  // Only take a whole page at the same boundary as DoInBatchesNonRepeated.
+  // A page with mixed levels, lists, multiple writes or a final short batch retains
+  // the existing encoder state and follows the ordinary path.
+  std::optional<int64_t> TryWriteUniformPage(int64_t count, const int16_t* definitions,
+                                             const int16_t* repetitions,
+                                             const T* values) {
+    const auto max_level = descr_->max_definition_level();
+    if constexpr (!std::is_same_v<T, ByteArray>) {
+      if (max_level == 0) return std::nullopt;
+    }
+    // The hybrid encoder emits a repeated run after eight equal entries.
+    if (num_buffered_values_ != 0 || count != properties_->max_rows_per_page() ||
+        count > properties_->write_batch_size() || count < 8 || count > INT32_MAX / 2 ||
+        repetitions || descr_->max_repetition_level() != 0) {
+      return std::nullopt;
+    }
+    if (max_level && !definitions) return std::nullopt;
+    const int16_t level = max_level ? definitions[0] : 0;
+    // The two overlapping ranges compare each level to its predecessor.
+    if (max_level && (level < 0 || level > max_level ||
+                      !std::equal(definitions + 1, definitions + count, definitions))) {
+      return std::nullopt;
+    }
+    const int64_t present = level == max_level ? count : 0;
+    UniformPage uniform{level};
+    bool repeated_binary = false;
+    if constexpr (std::is_same_v<T, ByteArray>) {
+      if (present && current_dict_encoder_ && current_dict_encoder_->num_entries() <= 1 &&
+          !bloom_filter_writer_ && !chunk_geospatial_statistics_) {
+        repeated_binary = UniformPage::HasOneBinaryValue(values, count);
+      }
+    }
+    if (!repeated_binary && !max_level) return std::nullopt;
+    if (page_size_statistics_ &&
+        !page_size_statistics_->definition_level_histogram.empty()) {
+      page_size_statistics_->definition_level_histogram[level] += count;
+    }
+    num_buffered_rows_ += count;
+    rows_written_ += count;
+
+    if constexpr (std::is_same_v<T, ByteArray>) {
+      if (repeated_binary) {
+        // With at most one previous key, this is either that key (index 0) or
+        // the next new one. Subsequent mixed dictionaries use the ordinary path.
+        WriteValues(values, 1, 0);
+        uniform.repeated_index = current_dict_encoder_->num_entries() - 1;
+        uniform.index_bit_width = current_dict_encoder_->bit_width();
+        if (page_statistics_) {
+          page_statistics_->IncrementNumValues(count - 1);
+        }
+        if (page_size_statistics_) {
+          page_size_statistics_->IncrementUnencodedByteArrayDataBytes(
+              int64_t{::arrow::util::SafeLoad(values).len} * (count - 1));
+        }
+      }
+    }
+    if (!repeated_binary) WriteValues(values, present, count - present);
+    CommitWriteAndCheckPageLimit(count, present, count - present, true, &uniform);
+    CheckDictionarySizeLimit();
+    return present;
+  }
+
   int64_t WriteBatchInternal(int64_t num_values, const int16_t* def_levels,
                              const int16_t* rep_levels, const T* values) {
+    if (auto written = TryWriteUniformPage(num_values, def_levels, rep_levels, values)) {
+      return *written;
+    }
     // We check for DataPage limits only after we have inserted the values. If a user
     // writes a large number of values, the DataPage size can be much above the limit.
     // The purpose of this chunking is to bound this. Even if a user writes large number
@@ -1833,7 +1961,8 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
   }
 
   void CommitWriteAndCheckPageLimit(int64_t num_levels, int64_t num_values,
-                                    int64_t num_nulls, bool check_page_limit) {
+                                    int64_t num_nulls, bool check_page_limit,
+                                    const UniformPage* uniform = nullptr) {
     num_buffered_values_ += num_levels;
     num_buffered_encoded_values_ += num_values;
     num_buffered_nulls_ += num_nulls;
@@ -1841,7 +1970,7 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     if (check_page_limit &&
         (current_encoder_->EstimatedDataEncodedSize() >= properties_->data_pagesize() ||
          num_buffered_rows_ >= properties_->max_rows_per_page())) {
-      AddDataPage();
+      AddDataPage(uniform);
     }
   }
 
