@@ -53,6 +53,14 @@ struct Config {
   size_t sample_target = size_t{1} << 14;
   /// Table ceiling, counting the 256 resident literals.
   size_t max_symbols = size_t{1} << 16;
+  /// A symbol or pair must be seen this often in the whole sample to stay in the
+  /// table; a round that reads a part of the sample scales it down. 5 is the
+  /// reference's constant, chosen for 255 symbols and a 16 KiB sample.
+  uint64_t min_count_in_full_sample = 5;
+  /// The rounds read 8/128 of the sample first and this much more each time, up to
+  /// all of it. 30 is the reference's constant and gives five rounds. A symbol grows
+  /// by one pair per round, so a smaller step lets a large table find more symbols.
+  size_t sample_fraction_step = 30;
   /// Sample-selection seed. The reference's constant.
   uint64_t seed = 4637947;
 };

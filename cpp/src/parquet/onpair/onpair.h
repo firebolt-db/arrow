@@ -71,6 +71,8 @@ struct Config {
   /// does; columns with many long tokens sharing a prefix then store larger and train
   /// slower. Matching against a finished dictionary finds every token either way.
   bool long_token_trie = true;
+  /// The longest token training builds, in bytes, from 2 to kMaxTokenSize.
+  size_t max_token_len = kMaxTokenSize;
   /// Upper bound on the bytes training reads, whatever sample_fraction allows, so
   /// that training time is bounded on a large chunk. With the default
   /// sample_fraction it applies only to chunks above about 427 MiB.

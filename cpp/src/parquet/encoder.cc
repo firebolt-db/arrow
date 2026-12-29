@@ -2556,6 +2556,13 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
       default:
         throw ParquetException("PFOR_BYTE_ARRAY encoder only supports BYTE_ARRAY");
     }
+  } else if (encoding == Encoding::FSST) {
+    // The column writer reaches this when a dictionary-encoded chunk falls back to FSST.
+    if (properties == nullptr || descr == nullptr) {
+      throw ParquetException("FSST encoder needs the writer properties of its column");
+    }
+    return MakeFsstEncoder(descr, properties->fsst_offset_encoding(descr->path()), pool,
+                           properties->symbol_table_options(descr->path()));
   } else {
     ParquetException::NYI("Selected encoding is not supported");
   }

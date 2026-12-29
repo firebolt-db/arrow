@@ -277,9 +277,9 @@ class Trainer {
     std::vector<Sym> best_syms = syms_;
     std::vector<uint32_t> best_count1 = count1_;
 
-    // Five rounds at sample fractions 8, 38, 68, 98, 128; the last measures the
-    // table it inherits without proposing a new one.
-    for (size_t frac = 8;; frac += 30) {
+    // With the reference's step: five rounds at sample fractions 8, 38, 68, 98, 128.
+    // The last round measures the table it inherits without proposing a new one.
+    for (size_t frac = 8;; frac = std::min<size_t>(frac + cfg_.sample_fraction_step, 128)) {
       std::fill(count1_.begin(), count1_.end(), 0u);
       pairs_.Clear();
       const int64_t gain = CompressCount(frac);
@@ -401,7 +401,7 @@ class Trainer {
 
   // Clear the table and refill it from the highest-scoring candidates.
   void MakeTable(size_t frac) {
-    const uint64_t min_count = (5 * frac) / 128;
+    const uint64_t min_count = (cfg_.min_count_in_full_sample * frac) / 128;
     cands_.Reset(syms_.size() + pairs_.used().size());
 
     // Every counted symbol is a candidate to keep.

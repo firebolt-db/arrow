@@ -19,6 +19,7 @@
 #include "parquet/static_symbol_table.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -88,6 +89,23 @@ std::vector<std::string> TrainFsst8(const uint8_t* bytes, const uint32_t* offset
   return symbols;
 }
 
+/// How the FSST trainer for wide codes differs from the reference FSST, whose numbers
+/// are chosen for 255 symbols. With them a table of 65536 codes stays mostly empty
+/// (a third of the codes used on a column of URLs): the reference reads 16 KiB, drops
+/// every symbol seen fewer than 5 times in that sample, and runs 5 rounds, in each
+/// of which a symbol can grow by one pair. The numbers here are measured on URL and
+/// title columns: more rounds or a lower count did not compress better.
+///
+/// The bytes of values the trainer reads for every code of the table, and the most it
+/// reads. 12 bit codes read 4 MiB and 16 bit codes 16 MiB. Training time grows with
+/// the sample, and a table of 4096 codes is full after 4 MiB.
+constexpr size_t kWideFsstTrainingBytesPerCode = 1024;
+constexpr size_t kWideFsstMaxTrainingBytes = size_t{16} << 20;
+/// A symbol must be seen this often in the sample to stay in the table.
+constexpr uint64_t kWideFsstMinCount = 2;
+/// Gives 9 rounds: each reads 15/128 of the sample more than the one before.
+constexpr size_t kWideFsstSampleFractionStep = 15;
+
 /// The symbols of a table trained by the FSST algorithm with codes wider than 8
 /// bits. Always holds the 256 symbols of one byte.
 std::vector<std::string> TrainWideFsst(const SymbolTableOptions& options,
@@ -96,9 +114,10 @@ std::vector<std::string> TrainWideFsst(const SymbolTableOptions& options,
   fsst16::Config config;
   config.max_symbol_len = options.fsst_max_symbol_length;
   config.max_symbols = max_symbol_count;
-  // The reference FSST samples 16 KiB, which is enough for 255 symbols. A larger
-  // table needs more text to find its symbols, so the sample grows with the table.
-  config.sample_target = max_symbol_count * 64;
+  config.sample_target =
+      std::min(max_symbol_count * kWideFsstTrainingBytesPerCode, kWideFsstMaxTrainingBytes);
+  config.min_count_in_full_sample = kWideFsstMinCount;
+  config.sample_fraction_step = kWideFsstSampleFractionStep;
   const fsst16::Tokens tokens = fsst16::Train(bytes, offsets, num_rows, config);
   std::vector<std::string> symbols;
   symbols.reserve(tokens.num_tokens());
@@ -110,13 +129,20 @@ std::vector<std::string> TrainWideFsst(const SymbolTableOptions& options,
   return symbols;
 }
 
+/// The bytes of values that the OnPair trainer reads.
+constexpr int64_t kOnPairTrainingBytes = int64_t{16} << 20;
+
 /// The symbols of a table trained by OnPair. Always holds the 256 symbols of one byte.
-std::vector<std::string> TrainOnPair(uint8_t code_width_bits, const uint8_t* bytes,
+std::vector<std::string> TrainOnPair(const SymbolTableOptions& options,
+                                     uint8_t code_width_bits, const uint8_t* bytes,
                                      const uint32_t* offsets, size_t num_rows) {
   onpair::Config config;
   config.max_dict_bits = code_width_bits;
-  // The caller already passes a sample of the column chunk, so all of it is used.
-  config.sample_fraction = 1.0;
+  config.max_token_len = static_cast<size_t>(options.onpair_max_symbol_length);
+  // OnPair trains on rows picked at random from all rows it is given. About 16 MiB of
+  // them are enough for a table of this size, and more would only make training slower.
+  const double value_bytes = num_rows == 0 ? 0.0 : static_cast<double>(offsets[num_rows]);
+  config.sample_fraction = std::min(1.0, static_cast<double>(kOnPairTrainingBytes) / std::max(value_bytes, 1.0));
   const onpair::Column column =
       onpair::Compress(bytes, num_rows == 0 ? 0 : offsets[num_rows], offsets, num_rows, config);
   std::vector<std::string> symbols;
@@ -225,6 +251,10 @@ std::shared_ptr<StaticSymbolTable> StaticSymbolTable::Train(
       options.fsst_max_symbol_length > static_cast<int32_t>(kMaxSymbolLength)) {
     throw ParquetException("The longest FSST symbol must have between 2 and 16 bytes");
   }
+  if (options.onpair_max_symbol_length < 2 ||
+      options.onpair_max_symbol_length > static_cast<int32_t>(kMaxSymbolLength)) {
+    throw ParquetException("The longest OnPair symbol must have between 2 and 16 bytes");
+  }
   const SymbolTableType::type type = SymbolTableTypeOf(options.trainer);
   std::vector<std::string> symbols;
   switch (options.trainer) {
@@ -236,11 +266,24 @@ std::shared_ptr<StaticSymbolTable> StaticSymbolTable::Train(
       symbols = TrainWideFsst(options, MaxSymbolCount(type), bytes, offsets, num_rows);
       break;
     case TrainerType::kOnPair12:
-      symbols = TrainOnPair(12, bytes, offsets, num_rows);
+      symbols = TrainOnPair(options, 12, bytes, offsets, num_rows);
       break;
     case TrainerType::kOnPair16:
-      symbols = TrainOnPair(16, bytes, offsets, num_rows);
+      symbols = TrainOnPair(options, 16, bytes, offsets, num_rows);
       break;
+  }
+  // A table with 12 or 16 bit codes keeps its highest code unused, so that a reader has
+  // a code that stands for nothing: it can decode a fixed number of codes per step and
+  // fill the positions behind the end of a value with that code. The trainers return
+  // their symbols in the order they found them useful, so the last one that is not a
+  // single byte is given up.
+  if (type != SymbolTableType::FSST && symbols.size() >= MaxSymbolCount(type)) {
+    for (size_t i = symbols.size(); i-- > 0;) {
+      if (symbols[i].size() > 1) {
+        symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    }
   }
   return FromSymbols(type, std::move(symbols));
 }

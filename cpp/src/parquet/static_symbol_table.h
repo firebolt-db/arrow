@@ -77,6 +77,10 @@ constexpr size_t kMaxSymbolLength = 16;
 
 /// The byte that marks a literal byte in a value with 8 bit codes.
 constexpr uint8_t kEscapeCode = 255;
+/// The longest symbol the trainers build unless told otherwise. The layout allows
+/// 16 bytes. With 15, a reader can keep a symbol and its length in 16 bytes, which
+/// halves its lookup table against 16 byte symbols and costs next to no compression.
+constexpr int32_t kDefaultMaxSymbolLength = 15;
 
 /// The algorithm that chooses the symbols of a table, and the width of its codes.
 enum class TrainerType {
@@ -92,16 +96,29 @@ struct PARQUET_EXPORT SymbolTableOptions {
   TrainerType trainer = TrainerType::kFsst8;
   /// The longest symbol kFsst12 and kFsst16 may build, from 2 to 16 bytes. kFsst8
   /// always stops at 8 bytes and the OnPair trainers at 16.
-  int32_t fsst_max_symbol_length = 8;
+  int32_t fsst_max_symbol_length = kDefaultMaxSymbolLength;
+  /// The longest symbol the OnPair trainers may build, in bytes, from 2 to 16.
+  int32_t onpair_max_symbol_length = kDefaultMaxSymbolLength;
   /// The writer holds back the first data pages of a column chunk until they have
   /// this many value bytes, and trains the table on them. A chunk with fewer bytes
   /// trains on all of its values.
   int64_t training_data_bytes = int64_t{8} << 20;
+  /// Not 0: a column chunk that is written with a dictionary stores the dictionary
+  /// values in the layout of a data page with a symbol table, and trains the table on
+  /// them. Its dictionary may grow to this many value bytes instead of the dictionary
+  /// page size limit of the writer, as long as the dictionary is expected to save
+  /// space. 0: the dictionary page is PLAIN and keeps the limit of the writer.
+  ///
+  /// Off by default: the draft of the Parquet symbol table encodings leaves a
+  /// dictionary page with a symbol table to a later change of the format.
+  int64_t dictionary_value_bytes_limit = 0;
 
   bool operator==(const SymbolTableOptions& other) const {
     return trainer == other.trainer &&
            fsst_max_symbol_length == other.fsst_max_symbol_length &&
-           training_data_bytes == other.training_data_bytes;
+           onpair_max_symbol_length == other.onpair_max_symbol_length &&
+           training_data_bytes == other.training_data_bytes &&
+           dictionary_value_bytes_limit == other.dictionary_value_bytes_limit;
   }
   bool operator!=(const SymbolTableOptions& other) const { return !(*this == other); }
 };

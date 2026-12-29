@@ -18,6 +18,7 @@
 #include "parquet/column_writer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -35,6 +36,7 @@
 #include "arrow/type_traits.h"
 #include "arrow/util/bit_stream_utils_internal.h"
 #include "arrow/util/bit_util.h"
+#include "arrow/util/ubsan.h"
 #include "arrow/util/bitmap_ops.h"
 #include "arrow/util/checked_cast.h"
 #include "arrow/util/compression.h"
@@ -1833,9 +1835,78 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
         properties_->memory_pool(), current_dict_encoder_->dict_encoded_size());
     current_dict_encoder_->WriteDict(buffer->mutable_data());
 
+    if (WriteDictionaryPageWithSymbolTable(*buffer)) {
+      return;
+    }
     DictionaryPage page(buffer, current_dict_encoder_->num_entries(),
                         properties_->dictionary_page_encoding());
     total_bytes_written_ += pager_->WriteDictionaryPage(page);
+  }
+
+  /// True if the dictionary values of this column chunk are stored with a symbol
+  /// table: the column has a symbol table encoding and the option is not turned off.
+  bool StoresDictionaryWithSymbolTable() const {
+    if constexpr (std::is_same<T, ByteArray>::value) {
+      return properties_->encoding(descr_->path()) == Encoding::FSST &&
+             properties_->symbol_table_options(descr_->path())
+                     .dictionary_value_bytes_limit > 0;
+    } else {
+      return false;
+    }
+  }
+
+  /// Writes the dictionary page in the layout of a data page with a symbol table, and
+  /// the symbol table page behind it. `plain_dictionary` holds the values as a PLAIN
+  /// dictionary page. Returns false, and writes nothing, if the column does not store
+  /// its dictionary that way.
+  ///
+  /// The table is trained on the dictionary values. The encoder stays in
+  /// `symbol_table_encoder_of_dictionary_`: if the chunk falls back from the
+  /// dictionary, its later data pages use the same table, because a column chunk has
+  /// one symbol table.
+  bool WriteDictionaryPageWithSymbolTable(const Buffer& plain_dictionary) {
+    if constexpr (std::is_same<T, ByteArray>::value) {
+      if (!StoresDictionaryWithSymbolTable()) {
+        return false;
+      }
+      symbol_table::SymbolTableOptions options =
+          properties_->symbol_table_options(descr_->path());
+      // All values are trained on: the encoder must not train before it has them all.
+      options.training_data_bytes = std::numeric_limits<int64_t>::max();
+      auto encoder =
+          MakeFsstEncoder(descr_, properties_->fsst_offset_encoding(descr_->path()),
+                          properties_->memory_pool(), options);
+      auto* value_encoder = dynamic_cast<ValueEncoderType*>(encoder.get());
+
+      // A PLAIN dictionary page: for every value a 4 byte length, then the bytes.
+      const int num_entries = current_dict_encoder_->num_entries();
+      std::vector<ByteArray> values;
+      values.reserve(static_cast<size_t>(num_entries));
+      const uint8_t* position = plain_dictionary.data();
+      for (int entry = 0; entry < num_entries; ++entry) {
+        const uint32_t length = ::arrow::util::SafeLoadAs<uint32_t>(position);
+        values.emplace_back(length, position + sizeof(uint32_t));
+        position += sizeof(uint32_t) + length;
+      }
+      value_encoder->Put(values.data(), num_entries);
+      // The encoder holds the page back until it is trained.
+      std::shared_ptr<Buffer> body = encoder->FlushValues();
+      encoder->FinishFsstTraining();
+      if (body == nullptr) {
+        body = encoder->FlushBufferedFsstPage();
+      }
+      // A dictionary that the table does not shrink comes back as a PLAIN page.
+      const Encoding::type page_encoding = encoder->page_encoding();
+      DictionaryPage page(body, num_entries, page_encoding);
+      total_bytes_written_ += pager_->WriteDictionaryPage(page);
+      if (page_encoding == Encoding::FSST) {
+        WriteFsstSymbolTable(*encoder);
+      }
+      symbol_table_encoder_of_dictionary_ = std::move(encoder);
+      return true;
+    } else {
+      return false;
+    }
   }
 
   StatisticsPair GetPageStatistics() override {
@@ -1926,15 +1997,28 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
   std::unique_ptr<Encoder> current_encoder_;
   bool fsst_symbol_table_written_ = false;
 
+  /// The encoder that wrote the dictionary page with a symbol table, or null. Its
+  /// table is the table of the column chunk.
+  std::unique_ptr<Encoder> symbol_table_encoder_of_dictionary_;
+
   void WriteFsstSymbolTableIfReady() {
     if (fsst_symbol_table_written_ || !current_encoder_->fsst_training_complete()) {
       return;
     }
-    auto symbol_table = current_encoder_->fsst_symbol_table();
+    WriteFsstSymbolTable(*current_encoder_);
+  }
+
+  /// Writes the symbol table page of the column chunk from `encoder`, which must be
+  /// trained. A column chunk has one: later calls do nothing.
+  void WriteFsstSymbolTable(Encoder& encoder) {
+    if (fsst_symbol_table_written_) {
+      return;
+    }
+    auto symbol_table = encoder.fsst_symbol_table();
     if (symbol_table == nullptr) {
       throw ParquetException("FSST encoder did not provide a symbol table");
     }
-    SymbolTablePage page(symbol_table, current_encoder_->fsst_symbol_table_type(),
+    SymbolTablePage page(symbol_table, encoder.fsst_symbol_table_type(),
                          /*is_compressed=*/false);
     total_bytes_written_ += pager_->WriteSymbolTablePage(page);
     fsst_symbol_table_written_ = true;
@@ -2150,8 +2234,14 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
           IsDictionaryIndexEncoding(fallback_encoding)) {
         fallback_encoding = Encoding::PLAIN;
       }
-      current_encoder_ = MakeEncoder(ParquetType::type_num, fallback_encoding, false,
-                                     descr_, properties_->memory_pool(), properties_);
+      if (fallback_encoding == Encoding::FSST &&
+          symbol_table_encoder_of_dictionary_ != nullptr) {
+        // Trained on the dictionary values already, so no page is held back.
+        current_encoder_ = std::move(symbol_table_encoder_of_dictionary_);
+      } else {
+        current_encoder_ = MakeEncoder(ParquetType::type_num, fallback_encoding, false,
+                                       descr_, properties_->memory_pool(), properties_);
+      }
       current_value_encoder_ = dynamic_cast<ValueEncoderType*>(current_encoder_.get());
       current_dict_encoder_ = nullptr;  // not using dict
       encoding_ = fallback_encoding;
@@ -2171,10 +2261,40 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
       return;
     }
 
-    if (current_dict_encoder_->dict_encoded_size() >=
-        properties_->dictionary_pagesize_limit()) {
-      FallbackToPlainEncoding();
+    const int64_t dictionary_bytes = current_dict_encoder_->dict_encoded_size();
+    if (dictionary_bytes < properties_->dictionary_pagesize_limit()) {
+      return;
     }
+    if (StoresDictionaryWithSymbolTable() && IsLargeDictionaryWorthKeeping()) {
+      return;
+    }
+    FallbackToPlainEncoding();
+  }
+
+  /// Whether a dictionary that has passed the dictionary page size limit of the writer
+  /// should grow further, for a column that stores its dictionary with a symbol table.
+  ///
+  /// The dictionary saves the bytes of every repeated value and costs one index for
+  /// every row. Both are estimated: an index takes the bits that address the entries,
+  /// and a value shrinks to a third with a symbol table (measured on URL and title
+  /// columns: 2.4 to 3.9).
+  bool IsLargeDictionaryWorthKeeping() const {
+    const int64_t dictionary_bytes = current_dict_encoder_->dict_encoded_size();
+    const int64_t entry_count = current_dict_encoder_->num_entries();
+    const int64_t limit =
+        properties_->symbol_table_options(descr_->path()).dictionary_value_bytes_limit;
+    if (dictionary_bytes >= limit || entry_count == 0 || rows_written_ <= entry_count) {
+      return false;
+    }
+    constexpr double kExpectedCompressionRatio = 3.0;
+    const double encoded_value_bytes =
+        static_cast<double>(dictionary_bytes) / static_cast<double>(entry_count) /
+        kExpectedCompressionRatio;
+    const double index_bytes =
+        static_cast<double>(std::bit_width(static_cast<uint64_t>(entry_count))) / 8.0;
+    const double repeated_share =
+        1.0 - static_cast<double>(entry_count) / static_cast<double>(rows_written_);
+    return index_bytes < repeated_share * encoded_value_bytes;
   }
 
   void WriteValues(const T* values, int64_t num_values, int64_t num_nulls) {

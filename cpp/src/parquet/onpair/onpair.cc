@@ -60,6 +60,9 @@ void ValidateConfig(const Config& cfg) {
       cfg.sample_fraction > 1.0) {
     throw ParquetException("OnPair threshold fraction must be in (0, 1]");
   }
+  if (cfg.max_token_len < 2 || cfg.max_token_len > kMaxTokenSize) {
+    throw ParquetException("OnPair max_token_len must be between 2 and 16");
+  }
   if (cfg.max_training_bytes == 0) {
     throw ParquetException("OnPair training needs a positive byte limit");
   }
@@ -801,7 +804,7 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
       }
 
       size_t pair_len = prev_len + curr_len;
-      if (pair_len <= kMaxTokenSize) {
+      if (pair_len <= cfg.max_token_len) {
         uint32_t key =
             (static_cast<uint32_t>(prev_id) << 16) | static_cast<uint32_t>(curr_id);
         uint8_t count = freq.Bump(key);
