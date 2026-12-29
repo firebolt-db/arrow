@@ -304,7 +304,15 @@ struct Encoding {
      * bit-packing; values that cannot be converted losslessly are stored as
      * exceptions. See Encodings.md for the detailed specification.
      */
-    ALP = 10
+    ALP = 10,
+    /**
+     * Patched Frame of Reference (PFOR) encoding for INT32 and INT64. Provisional.
+     */
+    PFOR = 11,
+    /**
+     * PFOR-encoded cumulative byte offsets followed by the BYTE_ARRAY bytes. Provisional.
+     */
+    PFOR_BYTE_ARRAY = 12
   };
 };
 

@@ -284,6 +284,10 @@ std::string EncodingToString(Encoding::type t) {
       return "BYTE_STREAM_SPLIT";
     case Encoding::ALP:
       return "ALP";
+    case Encoding::PFOR:
+      return "PFOR";
+    case Encoding::PFOR_BYTE_ARRAY:
+      return "PFOR_BYTE_ARRAY";
     default:
       return "UNKNOWN";
   }

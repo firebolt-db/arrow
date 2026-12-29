@@ -47,6 +47,7 @@
 #include "arrow/util/checked_cast.h"
 #include "arrow/util/int_util_overflow.h"
 #include "arrow/util/logging_internal.h"
+#include "arrow/util/pfor/pfor_wrapper_internal.h"
 #include "arrow/util/rle_encoding_internal.h"
 #include "arrow/util/spaced_internal.h"
 #include "arrow/util/ubsan.h"
@@ -730,6 +731,27 @@ class PlainByteArrayDecoder : public PlainDecoder<ByteArrayType> {
   using Base = PlainDecoder<ByteArrayType>;
   using Base::DecodeSpaced;
   using Base::PlainDecoder;
+
+  int Skip(int num_values) override {
+    if (ARROW_PREDICT_FALSE(num_values < 0)) {
+      throw ParquetException("PLAIN Skip: num_values must be non-negative");
+    }
+    num_values = std::min(num_values, this->num_values_);
+    for (int i = 0; i < num_values; ++i) {
+      if (ARROW_PREDICT_FALSE(this->len_ < 4)) {
+        ParquetException::EofException();
+      }
+      const auto value_len = SafeLoadAs<int32_t>(this->data_);
+      if (ARROW_PREDICT_FALSE(value_len < 0 || value_len > this->len_ - 4)) {
+        ParquetException::EofException();
+      }
+      const int increment = value_len + 4;
+      this->data_ += increment;
+      this->len_ -= increment;
+    }
+    this->num_values_ -= num_values;
+    return num_values;
+  }
 
   // ----------------------------------------------------------------------
   // Dictionary read paths
@@ -2630,6 +2652,483 @@ class AlpDecoder : public TypedDecoderImpl<DType> {
   int64_t levels_remaining_{0};
 };
 
+// ----------------------------------------------------------------------
+// PFOR Decoder
+
+template <typename DType>
+class PforDecoder : public TypedDecoderImpl<DType> {
+ public:
+  using Base = TypedDecoderImpl<DType>;
+  using T = typename DType::c_type;
+  using VectorReader = typename ::arrow::util::pfor::PforWrapper<T>::VectorReader;
+
+  explicit PforDecoder(const ColumnDescriptor* descr,
+                       MemoryPool* pool = ::arrow::default_memory_pool())
+      : Base(descr, Encoding::PFOR), cached_vector_(AllocateBuffer(pool, 0)) {}
+
+  void SetData(int num_values, const uint8_t* data, int len) override {
+    // A decoder is cached per encoding and reused across the data pages of a
+    // column chunk, so every piece of state describing the previous page has to
+    // be dropped before anything below can throw. Otherwise a caller that
+    // catches the exception and decodes again would read the previous page,
+    // whose buffer may already be freed.
+    reader_.reset();
+    cached_vector_index_ = -1;
+    this->num_values_ = 0;
+    levels_remaining_ = 0;
+    if (num_values < 0 || len < 0 || (data == nullptr && len > 0)) {
+      throw ParquetException("PFOR SetData: num_values=" + std::to_string(num_values) +
+                             " len=" + std::to_string(len) +
+                             (data == nullptr ? " data=null" : ""));
+    }
+    Base::SetData(num_values, data, len);
+    this->num_values_ = 0;
+    // Every PFOR page has a header, even one with no values, so a page too short
+    // for it is rejected here whatever `num_values` says.
+    //
+    // `num_values` is the page's level count, which includes nulls, while a PFOR
+    // page stores only the non-null values. Its own header is the authority on
+    // how many, so take the count from there.
+    PARQUET_ASSIGN_OR_THROW(
+        auto reader, VectorReader::Open({this->data_, static_cast<size_t>(this->len_)}));
+    const int32_t encoded_values = reader.num_elements();
+    if (encoded_values > num_values) {
+      throw ParquetException("PFOR page declares " + std::to_string(encoded_values) +
+                             " values but the page header allows at most " +
+                             std::to_string(num_values));
+    }
+    reader_ = std::move(reader);
+    this->num_values_ = encoded_values;
+    levels_remaining_ = num_values;
+  }
+
+  int Decode(T* buffer, int max_values) override {
+    if (ARROW_PREDICT_FALSE(max_values < 0)) {
+      throw ParquetException("PFOR Decode: max_values must be non-negative");
+    }
+    max_values = std::min(max_values, this->num_values_);
+    if (max_values == 0) return 0;
+    DecodeInternal(buffer, max_values);
+    this->num_values_ -= max_values;
+    levels_remaining_ -= max_values;
+    CheckPageConsumed();
+    return max_values;
+  }
+
+  int Skip(int num_values) override {
+    if (ARROW_PREDICT_FALSE(num_values < 0)) {
+      throw ParquetException("PFOR Skip: num_values must be non-negative");
+    }
+    const int skipped = std::min(num_values, this->num_values_);
+    this->num_values_ -= skipped;
+    levels_remaining_ -= skipped;
+    CheckPageConsumed();
+    return skipped;
+  }
+
+  int DecodeSpaced(T* buffer, int num_values, int null_count, const uint8_t* valid_bits,
+                   int64_t valid_bits_offset) override {
+    const int decoded =
+        Base::DecodeSpaced(buffer, num_values, null_count, valid_bits, valid_bits_offset);
+    levels_remaining_ -= null_count;
+    CheckPageConsumed();
+    return decoded;
+  }
+
+  // `num_values` counts output slots; only the non-null ones are backed by
+  // encoded values, so decode that many and spread them over the valid runs.
+  int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
+                  int64_t valid_bits_offset,
+                  typename EncodingTraits<DType>::Accumulator* builder) override {
+    const int values_to_decode = CheckDecodeArrowArgs(num_values, null_count);
+
+    PARQUET_THROW_NOT_OK(builder->Reserve(num_values));
+
+    // 1. Land the values in the builder's storage packed to the right, so step 2
+    //    can expand them in place into their final positions. An all-null run
+    //    asks for no values, and a page carrying none has nothing to decode.
+    if (values_to_decode > 0) {
+      T* decode_out = builder->GetMutableValue(builder->length() + null_count);
+      DecodeInternal(decode_out, values_to_decode);
+    }
+
+    // 2. Expand the values into their final positions.
+    if (null_count == 0) {
+      builder->UnsafeAdvance(num_values);
+    } else {
+      ::arrow::util::internal::SpacedExpandLeftward(
+          reinterpret_cast<uint8_t*>(builder->GetMutableValue(builder->length())),
+          static_cast<int>(sizeof(T)), num_values, null_count, valid_bits,
+          valid_bits_offset);
+      builder->UnsafeAdvance(num_values, valid_bits, valid_bits_offset);
+    }
+    this->num_values_ -= values_to_decode;
+    levels_remaining_ -= num_values;
+    CheckPageConsumed();
+    return values_to_decode;
+  }
+
+  int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
+                  int64_t valid_bits_offset,
+                  typename EncodingTraits<DType>::DictAccumulator* out) override {
+    const int values_decoded = CheckDecodeArrowArgs(num_values, null_count);
+    std::vector<T> values(values_decoded);
+    if (Decode(values.data(), values_decoded) != values_decoded) {
+      ParquetException::EofException();
+    }
+    levels_remaining_ -= null_count;
+    CheckPageConsumed();
+
+    const T* data = values.data();
+    PARQUET_THROW_NOT_OK(out->Reserve(num_values));
+    VisitNullBitmapInline(
+        valid_bits, valid_bits_offset, num_values, null_count,
+        [&]() { PARQUET_THROW_NOT_OK(out->Append(*data++)); },
+        [&]() { PARQUET_THROW_NOT_OK(out->AppendNull()); });
+    return values_decoded;
+  }
+
+ private:
+  // Returns the number of non-null values to decode. It is checked against the
+  // page before anything is reserved or allocated for it.
+  int CheckDecodeArrowArgs(int num_values, int null_count) const {
+    if (ARROW_PREDICT_FALSE(num_values < 0 || null_count < 0 ||
+                            null_count > num_values)) {
+      throw ParquetException(
+          "PFOR DecodeArrow: num_values=" + std::to_string(num_values) +
+          " null_count=" + std::to_string(null_count));
+    }
+    const int values_to_decode = num_values - null_count;
+    if (ARROW_PREDICT_FALSE(this->num_values_ < values_to_decode)) {
+      ParquetException::EofException(
+          "PFOR DecodeArrow: not enough values available. "
+          "Available: " +
+          std::to_string(this->num_values_) +
+          ", requested: " + std::to_string(values_to_decode));
+    }
+    return values_to_decode;
+  }
+
+  void CheckPageConsumed() const {
+    ARROW_DCHECK_GE(levels_remaining_, 0) << "PFOR decoder consumed too many levels";
+    if (ARROW_PREDICT_FALSE(levels_remaining_ <= 0 && this->num_values_ > 0)) {
+      throw ParquetException("PFOR page has " + std::to_string(this->num_values_) +
+                             " unconsumed values after all levels were read");
+    }
+  }
+
+  void DecodeInternal(T* output, int count) {
+    const int32_t vector_size = reader_->vector_size();
+    int32_t processed = reader_->num_elements() - this->num_values_;
+    for (int32_t remaining = count; remaining > 0;) {
+      const int32_t vector_index = processed / vector_size;
+      const int32_t position = processed % vector_size;
+      PARQUET_ASSIGN_OR_THROW(const int32_t vector_length,
+                              reader_->VectorLength(vector_index));
+      const int32_t take = std::min(remaining, vector_length - position);
+      if (position == 0 && take == vector_length) {
+        PARQUET_THROW_NOT_OK(reader_->DecodeVector(
+            vector_index, {output, static_cast<size_t>(vector_length)}));
+      } else {
+        if (cached_vector_index_ != vector_index) {
+          PARQUET_THROW_NOT_OK(
+              cached_vector_->Resize(static_cast<int64_t>(vector_length) * sizeof(T),
+                                     /*shrink_to_fit=*/false));
+          PARQUET_THROW_NOT_OK(
+              reader_->DecodeVector(vector_index, {cached_vector_->mutable_data_as<T>(),
+                                                   static_cast<size_t>(vector_length)}));
+          cached_vector_index_ = vector_index;
+        }
+        std::memcpy(output, cached_vector_->data_as<T>() + position,
+                    static_cast<size_t>(take) * sizeof(T));
+      }
+      output += take;
+      processed += take;
+      remaining -= take;
+    }
+  }
+
+  std::optional<VectorReader> reader_;
+  // One vector of pool-backed scratch, reused when a batch begins or ends inside it.
+  std::shared_ptr<ResizableBuffer> cached_vector_;
+  int32_t cached_vector_index_ = -1;
+  int64_t levels_remaining_ = 0;
+};
+
+// ----------------------------------------------------------------------
+// PFOR_BYTE_ARRAY Decoder
+
+class PforByteArrayDecoder : public TypedDecoderImpl<ByteArrayType> {
+ public:
+  using Base = TypedDecoderImpl<ByteArrayType>;
+  using VectorReader = ::arrow::util::pfor::PforWrapper<int32_t>::VectorReader;
+
+  explicit PforByteArrayDecoder(const ColumnDescriptor* descr,
+                                MemoryPool* pool = ::arrow::default_memory_pool())
+      : Base(descr, Encoding::PFOR_BYTE_ARRAY),
+        pool_(pool),
+        cached_vector_(AllocateBuffer(pool, 0)),
+        batch_offsets_(AllocateBuffer(pool, 0)) {}
+
+  void SetData(int num_values, const uint8_t* data, int len) override {
+    reader_.reset();
+    raw_data_ = nullptr;
+    raw_data_len_ = 0;
+    current_index_ = 0;
+    cached_vector_index_ = -1;
+    this->num_values_ = 0;
+
+    if (num_values < 0 || len < 0 || (data == nullptr && len > 0)) {
+      throw ParquetException("PFOR_BYTE_ARRAY SetData: num_values=" +
+                             std::to_string(num_values) + " len=" + std::to_string(len));
+    }
+    if (len < static_cast<int>(sizeof(uint32_t))) {
+      throw ParquetException("PFOR_BYTE_ARRAY page too small for offset-stream length");
+    }
+    Base::SetData(num_values, data, len);
+    this->num_values_ = 0;
+
+    const uint32_t pfor_bytes = bit_util::FromLittleEndian(SafeLoadAs<uint32_t>(data));
+    if (static_cast<int64_t>(sizeof(uint32_t)) + static_cast<int64_t>(pfor_bytes) >
+        static_cast<int64_t>(len)) {
+      throw ParquetException("PFOR_BYTE_ARRAY offset stream exceeds page buffer");
+    }
+
+    PARQUET_ASSIGN_OR_THROW(
+        auto reader,
+        VectorReader::Open({data + sizeof(uint32_t), static_cast<size_t>(pfor_bytes)}));
+    if (reader.num_elements() < 1) {
+      throw ParquetException(
+          "PFOR_BYTE_ARRAY offset stream must contain at least 1 "
+          "offset (for 0 strings)");
+    }
+    const int32_t encoded_strings = reader.num_elements() - 1;
+    if (encoded_strings > num_values) {
+      throw ParquetException(
+          "PFOR_BYTE_ARRAY page declares " + std::to_string(encoded_strings) +
+          " strings but page header allows at most " + std::to_string(num_values));
+    }
+
+    reader_ = std::move(reader);
+    raw_data_ = data + sizeof(uint32_t) + pfor_bytes;
+    raw_data_len_ =
+        len - static_cast<int>(sizeof(uint32_t)) - static_cast<int>(pfor_bytes);
+    current_index_ = 0;
+    this->num_values_ = encoded_strings;
+  }
+
+  int Skip(int num_values) override {
+    if (ARROW_PREDICT_FALSE(num_values < 0)) {
+      throw ParquetException("PFOR_BYTE_ARRAY Skip: num_values must be non-negative");
+    }
+    const int skipped = std::min(num_values, this->num_values_);
+    current_index_ += skipped;
+    this->num_values_ -= skipped;
+    return skipped;
+  }
+
+  int Decode(ByteArray* buffer, int max_values) override {
+    if (ARROW_PREDICT_FALSE(max_values < 0)) {
+      throw ParquetException("PFOR_BYTE_ARRAY Decode: max_values must be non-negative");
+    }
+    max_values = std::min(max_values, this->num_values_);
+    if (max_values == 0) {
+      return 0;
+    }
+
+    // Fast path for single-row random seeks: decode only the pair
+    // (offsets[i], offsets[i + 1]) via O(1) vector jump + single-lane prefix sum.
+    if (max_values == 1) {
+      const int32_t vector_size = reader_->vector_size();
+      const int32_t vec_idx = current_index_ / vector_size;
+      const int32_t pos = current_index_ % vector_size;
+      int32_t start = 0;
+      int32_t end = 0;
+      if (cached_vector_index_ == vec_idx && pos + 1 < cached_vector_len_) {
+        const int32_t* cached = cached_vector_->data_as<int32_t>();
+        start = cached[pos];
+        end = cached[pos + 1];
+      } else {
+        PARQUET_ASSIGN_OR_THROW(auto pair, reader_->DecodeAdjacentPair(current_index_));
+        start = pair.first;
+        end = pair.second;
+      }
+      ValidateSpan(start, end);
+      buffer[0].len = static_cast<uint32_t>(end - start);
+      buffer[0].ptr = raw_data_ + start;
+      current_index_ += 1;
+      this->num_values_ -= 1;
+      return 1;
+    }
+
+    const int32_t* offsets = DecodeOffsetsForBatch(current_index_, max_values);
+    const uint8_t* base = raw_data_;
+    const uint32_t umax = static_cast<uint32_t>(raw_data_len_);
+    uint32_t bad = 0;
+    for (int i = 0; i < max_values; ++i) {
+      const uint32_t ustart = static_cast<uint32_t>(offsets[i]);
+      const uint32_t uend = static_cast<uint32_t>(offsets[i + 1]);
+      bad |= static_cast<uint32_t>(ustart > uend) | static_cast<uint32_t>(uend > umax);
+      buffer[i].len = uend - ustart;
+      buffer[i].ptr = base + ustart;
+    }
+    if (ARROW_PREDICT_FALSE(bad != 0)) {
+      ThrowInvalidSpan(offsets[0], offsets[max_values]);
+    }
+    current_index_ += max_values;
+    this->num_values_ -= max_values;
+    return max_values;
+  }
+
+  int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
+                  int64_t valid_bits_offset,
+                  typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
+    int result = 0;
+    PARQUET_THROW_NOT_OK(DecodeArrowDense(num_values, null_count, valid_bits,
+                                          valid_bits_offset, out, &result));
+    return result;
+  }
+
+  int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
+                  int64_t valid_bits_offset,
+                  typename EncodingTraits<ByteArrayType>::DictAccumulator* out) override {
+    ParquetException::NYI("DecodeArrow of DictAccumulator for PforByteArrayDecoder");
+  }
+
+ private:
+  ARROW_NOINLINE void ThrowInvalidSpan(int32_t start, int32_t end) const {
+    throw ParquetException("PFOR_BYTE_ARRAY invalid string offset span [" +
+                           std::to_string(start) + ", " + std::to_string(end) +
+                           "] for payload of " + std::to_string(raw_data_len_) +
+                           " bytes");
+  }
+
+  void ValidateSpan(int32_t start, int32_t end) const {
+    if (ARROW_PREDICT_FALSE(start < 0 || end < start || end > raw_data_len_)) {
+      ThrowInvalidSpan(start, end);
+    }
+  }
+
+  // Decode `count + 1` consecutive offsets starting at `start_index` into
+  // `batch_offsets_` and return a pointer to them.
+  const int32_t* DecodeOffsetsForBatch(int32_t start_index, int32_t count) {
+    const int32_t needed = count + 1;
+    PARQUET_THROW_NOT_OK(batch_offsets_->Resize(
+        static_cast<int64_t>(needed) * sizeof(int32_t), /*shrink_to_fit=*/false));
+    int32_t* out = batch_offsets_->mutable_data_as<int32_t>();
+
+    const int32_t vector_size = reader_->vector_size();
+    int32_t processed = start_index;
+    int32_t remaining = needed;
+    while (remaining > 0) {
+      const int32_t vector_index = processed / vector_size;
+      const int32_t position = processed % vector_size;
+      PARQUET_ASSIGN_OR_THROW(const int32_t vector_length,
+                              reader_->VectorLength(vector_index));
+      const int32_t take = std::min(remaining, vector_length - position);
+      if (position == 0 && take == vector_length) {
+        PARQUET_THROW_NOT_OK(reader_->DecodeVector(
+            vector_index, {out, static_cast<size_t>(vector_length)}));
+      } else {
+        if (cached_vector_index_ != vector_index) {
+          PARQUET_THROW_NOT_OK(cached_vector_->Resize(
+              static_cast<int64_t>(vector_length) * sizeof(int32_t),
+              /*shrink_to_fit=*/false));
+          PARQUET_THROW_NOT_OK(reader_->DecodeVector(
+              vector_index, {cached_vector_->mutable_data_as<int32_t>(),
+                             static_cast<size_t>(vector_length)}));
+          cached_vector_index_ = vector_index;
+          cached_vector_len_ = vector_length;
+        }
+        std::memcpy(out, cached_vector_->data_as<int32_t>() + position,
+                    static_cast<size_t>(take) * sizeof(int32_t));
+      }
+      out += take;
+      processed += take;
+      remaining -= take;
+    }
+    return batch_offsets_->data_as<int32_t>();
+  }
+
+  Status DecodeArrowDense(int num_values, int null_count, const uint8_t* valid_bits,
+                          int64_t valid_bits_offset,
+                          typename EncodingTraits<ByteArrayType>::Accumulator* out,
+                          int* out_num_values) {
+    if (ARROW_PREDICT_FALSE(num_values < 0 || null_count < 0 ||
+                            null_count > num_values)) {
+      return Status::Invalid("PFOR_BYTE_ARRAY DecodeArrow: invalid counts");
+    }
+    const int num_valid = num_values - null_count;
+    if (ARROW_PREDICT_FALSE(num_valid > this->num_values_)) {
+      ParquetException::EofException(
+          "PFOR_BYTE_ARRAY DecodeArrow: not enough values available");
+    }
+
+    const int32_t* offsets = nullptr;
+    int64_t total_data_bytes = 0;
+    if (num_valid > 0) {
+      if (num_valid == 1) {
+        PARQUET_ASSIGN_OR_THROW(auto pair, reader_->DecodeAdjacentPair(current_index_));
+        ValidateSpan(pair.first, pair.second);
+        PARQUET_THROW_NOT_OK(
+            batch_offsets_->Resize(2 * sizeof(int32_t), /*shrink_to_fit=*/false));
+        int32_t* dst = batch_offsets_->mutable_data_as<int32_t>();
+        dst[0] = pair.first;
+        dst[1] = pair.second;
+        offsets = dst;
+        total_data_bytes = pair.second - pair.first;
+      } else {
+        offsets = DecodeOffsetsForBatch(current_index_, num_valid);
+        ValidateSpan(offsets[0], offsets[num_valid]);
+        total_data_bytes = offsets[num_valid] - offsets[0];
+      }
+    }
+
+    auto visit_binary_helper = [&](auto* helper) {
+      int value_idx = 0;
+      int64_t remaining_bytes = total_data_bytes;
+      RETURN_NOT_OK(VisitBitRuns(
+          valid_bits, valid_bits_offset, num_values,
+          [&](int64_t position, int64_t run_length, bool is_valid) {
+            if (is_valid) {
+              for (int64_t i = 0; i < run_length; ++i) {
+                const int32_t start = offsets[value_idx];
+                const int32_t end = offsets[value_idx + 1];
+                if (ARROW_PREDICT_FALSE(start < 0 || end < start ||
+                                        end > raw_data_len_)) {
+                  return Status::Invalid("PFOR_BYTE_ARRAY invalid string offset span");
+                }
+                const int32_t len = end - start;
+                RETURN_NOT_OK(
+                    helper->AppendValue(raw_data_ + start, len, remaining_bytes));
+                remaining_bytes -= len;
+                ++value_idx;
+              }
+              return Status::OK();
+            } else {
+              return helper->AppendNulls(run_length);
+            }
+          }));
+      current_index_ += num_valid;
+      this->num_values_ -= num_valid;
+      *out_num_values = num_valid;
+      return Status::OK();
+    };
+    return DispatchArrowBinaryHelper<ByteArrayType>(out, num_values, total_data_bytes,
+                                                    visit_binary_helper);
+  }
+
+  MemoryPool* pool_;
+  std::optional<VectorReader> reader_;
+  const uint8_t* raw_data_ = nullptr;
+  int32_t raw_data_len_ = 0;
+  int32_t current_index_ = 0;
+  std::shared_ptr<ResizableBuffer> cached_vector_;
+  int32_t cached_vector_index_ = -1;
+  int32_t cached_vector_len_ = 0;
+  std::shared_ptr<ResizableBuffer> batch_offsets_;
+};
+
 }  // namespace
 
 // ----------------------------------------------------------------------
@@ -2715,6 +3214,20 @@ std::unique_ptr<Decoder> MakeDecoder(Type::type type_num, Encoding::type encodin
       return std::make_unique<RleBooleanDecoder>(descr);
     }
     throw ParquetException("RLE encoding only supports BOOLEAN");
+  } else if (encoding == Encoding::PFOR) {
+    switch (type_num) {
+      case Type::INT32:
+        return std::make_unique<PforDecoder<Int32Type>>(descr, pool);
+      case Type::INT64:
+        return std::make_unique<PforDecoder<Int64Type>>(descr, pool);
+      default:
+        throw ParquetException("PFOR decoder only supports INT32 and INT64");
+    }
+  } else if (encoding == Encoding::PFOR_BYTE_ARRAY) {
+    if (type_num == Type::BYTE_ARRAY) {
+      return std::make_unique<PforByteArrayDecoder>(descr, pool);
+    }
+    throw ParquetException("PFOR_BYTE_ARRAY decoder only supports BYTE_ARRAY");
   } else {
     ParquetException::NYI("Selected encoding is not supported");
   }
@@ -2759,7 +3272,7 @@ std::vector<Encoding::type> SupportedEncodings(Type::type physical_type) {
     case Type::INT32:
     case Type::INT64:
       return {Encoding::PLAIN, Encoding::DELTA_BINARY_PACKED,
-              Encoding::BYTE_STREAM_SPLIT};
+              Encoding::BYTE_STREAM_SPLIT, Encoding::PFOR};
     case Type::INT96:
       return {Encoding::PLAIN};
     case Type::FLOAT:
@@ -2769,7 +3282,7 @@ std::vector<Encoding::type> SupportedEncodings(Type::type physical_type) {
       return {Encoding::PLAIN, Encoding::BYTE_STREAM_SPLIT, Encoding::DELTA_BYTE_ARRAY};
     case Type::BYTE_ARRAY:
       return {Encoding::PLAIN, Encoding::DELTA_LENGTH_BYTE_ARRAY,
-              Encoding::DELTA_BYTE_ARRAY};
+              Encoding::DELTA_BYTE_ARRAY, Encoding::PFOR_BYTE_ARRAY};
     default:
       throw ParquetException("Invalid physical type");
   }

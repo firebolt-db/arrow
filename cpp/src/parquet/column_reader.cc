@@ -1180,6 +1180,8 @@ class ColumnReaderImplBase {
         case Encoding::PLAIN:
         case Encoding::BYTE_STREAM_SPLIT:
         case Encoding::ALP:
+        case Encoding::PFOR:
+        case Encoding::PFOR_BYTE_ARRAY:
         case Encoding::RLE:
         case Encoding::DELTA_BINARY_PACKED:
         case Encoding::DELTA_BYTE_ARRAY:

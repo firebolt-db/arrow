@@ -42,6 +42,7 @@
 #include "arrow/util/hashing.h"
 #include "arrow/util/int_util_overflow.h"
 #include "arrow/util/logging_internal.h"
+#include "arrow/util/pfor/pfor_wrapper_internal.h"
 #include "arrow/util/rle_encoding_internal.h"
 #include "arrow/util/spaced_internal.h"
 #include "arrow/util/ubsan.h"
@@ -49,6 +50,7 @@
 
 #include "parquet/exception.h"
 #include "parquet/platform.h"
+#include "parquet/properties.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
 
@@ -89,6 +91,19 @@ int64_t GetBinaryDataSize(const ::arrow::BinaryViewArray& array) {
       *array.data(),
       [&](std::string_view v) { total_size += static_cast<int64_t>(v.size()); }, [] {});
   return total_size;
+}
+
+// Calls `encoder->Put` once per run of valid values.
+template <typename Encoder, typename T>
+void PutSpacedRuns(Encoder* encoder, const T* src, int num_values,
+                   const uint8_t* valid_bits, int64_t valid_bits_offset) {
+  if (valid_bits == nullptr || num_values == 0) {
+    return encoder->Put(src, num_values);
+  }
+  ::arrow::internal::VisitSetBitRunsVoid(
+      valid_bits, valid_bits_offset, num_values, [&](int64_t start, int64_t length) {
+        encoder->Put(src + start, static_cast<int>(length));
+      });
 }
 
 class EncoderImpl : virtual public Encoder {
@@ -1853,6 +1868,240 @@ std::shared_ptr<Buffer> RleBooleanEncoder::FlushValues() {
   return buffer;
 }
 
+// ----------------------------------------------------------------------
+// PFOR Encoder
+
+// The encoder holds a page's values until FlushValues encodes them, so its
+// memory grows with the page. The column writer does not fall back to PLAIN
+// when PFOR saves no space.
+template <typename DType>
+class PforEncoder : public EncoderImpl, virtual public TypedEncoder<DType> {
+ public:
+  using T = typename DType::c_type;
+  using TypedEncoder<DType>::Put;
+
+  PforEncoder(const ColumnDescriptor* descr, MemoryPool* pool,
+              const ::arrow::util::pfor::PforEncodeOptions& options)
+      : EncoderImpl(descr, Encoding::PFOR, pool), pool_(pool), options_(options) {}
+
+  std::shared_ptr<Buffer> FlushValues() override {
+    if (ARROW_PREDICT_FALSE(values_.size() >
+                            static_cast<size_t>(std::numeric_limits<int32_t>::max()))) {
+      throw ParquetException("PFOR page cannot hold more than ",
+                             std::numeric_limits<int32_t>::max(), " values");
+    }
+    // An all-null optional page adds no values and is still written, so an empty
+    // buffer has to encode to a header-only page rather than to zero bytes, which
+    // the reader would reject for having no header to load.
+    const int32_t num_values = static_cast<int32_t>(values_.size());
+    PARQUET_ASSIGN_OR_THROW(
+        int64_t max_size,
+        ::arrow::util::pfor::PforWrapper<T>::GetMaxCompressedSize(num_values));
+    PARQUET_ASSIGN_OR_THROW(auto buffer,
+                            ::arrow::AllocateResizableBuffer(max_size, pool_));
+
+    int64_t comp_size = max_size;
+    PARQUET_THROW_NOT_OK(::arrow::util::pfor::PforWrapper<T>::Encode(
+        values_.data(), num_values, buffer->mutable_data(), &comp_size, options_));
+
+    PARQUET_THROW_NOT_OK(buffer->Resize(comp_size));
+    values_.clear();
+    return buffer;
+  }
+
+  int64_t EstimatedDataEncodedSize() override {
+    return static_cast<int64_t>(values_.size() * sizeof(T));
+  }
+
+  void Put(const ::arrow::Array& values) override {
+    const auto& data = *values.data();
+    if (data.length > std::numeric_limits<int32_t>::max()) {
+      throw ParquetException("Array cannot be longer than ",
+                             std::numeric_limits<int32_t>::max());
+    }
+    if (values.null_count() == 0) {
+      Put(data.template GetValues<T>(1), static_cast<int>(data.length));
+    } else {
+      PutSpaced(data.template GetValues<T>(1), static_cast<int>(data.length),
+                data.GetValues<uint8_t>(0, 0), data.offset);
+    }
+  }
+
+  void Put(const T* buffer, int num_values) override {
+    values_.insert(values_.end(), buffer, buffer + num_values);
+  }
+
+  void PutSpaced(const T* src, int num_values, const uint8_t* valid_bits,
+                 int64_t valid_bits_offset) override {
+    if (valid_bits != NULLPTR) {
+      PARQUET_ASSIGN_OR_THROW(auto buffer,
+                              ::arrow::AllocateBuffer(num_values * sizeof(T), pool_));
+      T* dest = reinterpret_cast<T*>(buffer->mutable_data());
+      int num_valid = ::arrow::util::internal::SpacedCompress<T>(
+          src, num_values, valid_bits, valid_bits_offset, dest);
+      Put(dest, num_valid);
+    } else {
+      Put(src, num_values);
+    }
+  }
+
+ private:
+  MemoryPool* pool_;
+  ::arrow::util::pfor::PforEncodeOptions options_;
+  std::vector<T> values_;
+};
+
+// ----------------------------------------------------------------------
+// PFOR_BYTE_ARRAY Encoder
+//
+// Page layout for N non-null BYTE_ARRAY values:
+//   [u32 little-endian pfor_offsets_byte_len]
+//   [PFOR(int32_t offsets[0 .. N])]   (cumulative byte offsets, offsets[0] == 0)
+//   [raw concatenated string bytes]   (offsets[N] bytes)
+//
+// Adjacent differences of cumulative offsets are the string lengths themselves.
+// Encoding offsets with PFOR-FastLanes delta gives O(1) page-to-vector jump
+// and <= 32-addition single-lane random seeks to any string in the page.
+class PforByteArrayEncoder : public EncoderImpl,
+                             virtual public TypedEncoder<ByteArrayType> {
+ public:
+  PforByteArrayEncoder(const ColumnDescriptor* descr, MemoryPool* pool,
+                       const ::arrow::util::pfor::PforEncodeOptions& options)
+      : EncoderImpl(descr, Encoding::PFOR_BYTE_ARRAY, pool),
+        pool_(pool),
+        options_(options),
+        sink_(pool) {
+    offsets_.push_back(0);
+  }
+
+  std::shared_ptr<Buffer> FlushValues() override {
+    if (ARROW_PREDICT_FALSE(offsets_.size() >
+                            static_cast<size_t>(std::numeric_limits<int32_t>::max()))) {
+      throw ParquetException("PFOR_BYTE_ARRAY page has too many values");
+    }
+    const int32_t num_offsets = static_cast<int32_t>(offsets_.size());
+    PARQUET_ASSIGN_OR_THROW(
+        const int64_t max_pfor_size,
+        ::arrow::util::pfor::PforWrapper<int32_t>::GetMaxCompressedSize(num_offsets));
+
+    std::shared_ptr<Buffer> raw_bytes;
+    PARQUET_THROW_NOT_OK(sink_.Finish(&raw_bytes));
+    sink_.Reset();
+
+    const int64_t max_total =
+        static_cast<int64_t>(sizeof(uint32_t)) + max_pfor_size + raw_bytes->size();
+    PARQUET_ASSIGN_OR_THROW(auto out, ::arrow::AllocateResizableBuffer(max_total, pool_));
+    uint8_t* out_data = out->mutable_data();
+
+    int64_t pfor_size = max_pfor_size;
+    PARQUET_THROW_NOT_OK(::arrow::util::pfor::PforWrapper<int32_t>::Encode(
+        offsets_.data(), num_offsets, out_data + sizeof(uint32_t), &pfor_size, options_));
+    if (ARROW_PREDICT_FALSE(pfor_size > std::numeric_limits<uint32_t>::max())) {
+      throw ParquetException("PFOR_BYTE_ARRAY encoded offsets exceed uint32_t size");
+    }
+
+    ::arrow::util::SafeStore(
+        out_data, ::arrow::bit_util::ToLittleEndian(static_cast<uint32_t>(pfor_size)));
+    if (raw_bytes->size() > 0) {
+      std::memcpy(out_data + sizeof(uint32_t) + pfor_size, raw_bytes->data(),
+                  static_cast<size_t>(raw_bytes->size()));
+    }
+
+    const int64_t final_size =
+        static_cast<int64_t>(sizeof(uint32_t)) + pfor_size + raw_bytes->size();
+    PARQUET_THROW_NOT_OK(out->Resize(final_size, /*shrink_to_fit=*/false));
+    offsets_.clear();
+    offsets_.push_back(0);
+    return out;
+  }
+
+  int64_t EstimatedDataEncodedSize() override {
+    // Estimate ~1 byte per offset plus accumulated string payload bytes.
+    return sink_.length() + static_cast<int64_t>(offsets_.size()) +
+           static_cast<int64_t>(sizeof(uint32_t));
+  }
+
+  using TypedEncoder<ByteArrayType>::Put;
+
+  void Put(const ::arrow::Array& values) override {
+    AssertVarLengthBinary(values);
+    if (::arrow::is_binary_like(values.type_id())) {
+      PutBinaryArray(checked_cast<const ::arrow::BinaryArray&>(values));
+    } else if (::arrow::is_large_binary_like(values.type_id())) {
+      PutBinaryArray(checked_cast<const ::arrow::LargeBinaryArray&>(values));
+    } else if (::arrow::is_binary_view_like(values.type_id())) {
+      PutBinaryArray(checked_cast<const ::arrow::BinaryViewArray&>(values));
+    } else {
+      throw ParquetException("Only binary-like data supported, got " +
+                             values.type()->ToString());
+    }
+  }
+
+  void Put(const ByteArray* src, int num_values) override {
+    if (num_values == 0) {
+      return;
+    }
+    uint32_t total_increment_size = 0;
+    offsets_.reserve(offsets_.size() + static_cast<size_t>(num_values));
+    int32_t cur_offset = offsets_.back();
+    for (int idx = 0; idx < num_values; ++idx) {
+      const uint32_t len = src[idx].len;
+      if (ARROW_PREDICT_FALSE(len > kMaxByteArraySize) ||
+          ARROW_PREDICT_FALSE(
+              AddWithOverflow(total_increment_size, len, &total_increment_size))) {
+        throw ParquetException("excess expansion in PFOR_BYTE_ARRAY");
+      }
+      if (ARROW_PREDICT_FALSE(
+              AddWithOverflow(cur_offset, static_cast<int32_t>(len), &cur_offset))) {
+        throw ParquetException("excess expansion in PFOR_BYTE_ARRAY");
+      }
+      offsets_.push_back(cur_offset);
+    }
+    if (total_increment_size > 0) {
+      PARQUET_THROW_NOT_OK(sink_.Reserve(total_increment_size));
+      for (int idx = 0; idx < num_values; ++idx) {
+        if (src[idx].len > 0) {
+          sink_.UnsafeAppend(src[idx].ptr, src[idx].len);
+        }
+      }
+      unencoded_byte_array_data_bytes_ += total_increment_size;
+    }
+  }
+
+  void PutSpaced(const ByteArray* src, int num_values, const uint8_t* valid_bits,
+                 int64_t valid_bits_offset) override {
+    PutSpacedRuns(this, src, num_values, valid_bits, valid_bits_offset);
+  }
+
+ private:
+  template <typename ArrayType>
+  void PutBinaryArray(const ArrayType& array) {
+    int32_t cur_offset = offsets_.back();
+    PARQUET_THROW_NOT_OK(::arrow::VisitArraySpanInline<typename ArrayType::TypeClass>(
+        *array.data(),
+        [&](::std::string_view view) {
+          if (ARROW_PREDICT_FALSE(view.size() > kMaxByteArraySize)) {
+            return Status::Invalid(
+                "Parquet cannot store strings with size 2GB or more, got: ", view.size());
+          }
+          if (ARROW_PREDICT_FALSE(AddWithOverflow(
+                  cur_offset, static_cast<int32_t>(view.size()), &cur_offset))) {
+            return Status::Invalid("excess expansion in PFOR_BYTE_ARRAY");
+          }
+          offsets_.push_back(cur_offset);
+          PARQUET_THROW_NOT_OK(sink_.Append(view.data(), view.length()));
+          unencoded_byte_array_data_bytes_ += view.size();
+          return Status::OK();
+        },
+        []() { return Status::OK(); }));
+  }
+
+  MemoryPool* pool_;
+  ::arrow::util::pfor::PforEncodeOptions options_;
+  ::arrow::BufferBuilder sink_;
+  std::vector<int32_t> offsets_;
+};
+
 }  // namespace
 
 // ----------------------------------------------------------------------
@@ -1861,6 +2110,14 @@ std::shared_ptr<Buffer> RleBooleanEncoder::FlushValues() {
 std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encoding,
                                      bool use_dictionary, const ColumnDescriptor* descr,
                                      MemoryPool* pool) {
+  return MakeEncoder(type_num, encoding, use_dictionary, descr, pool,
+                     /*properties=*/NULLPTR);
+}
+
+std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encoding,
+                                     bool use_dictionary, const ColumnDescriptor* descr,
+                                     MemoryPool* pool,
+                                     const WriterProperties* properties) {
   if (use_dictionary) {
     switch (type_num) {
       case Type::INT32:
@@ -1962,6 +2219,43 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
       default:
         throw ParquetException(
             "DELTA_BYTE_ARRAY only supports BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY");
+    }
+  } else if (encoding == Encoding::PFOR) {
+    // The delta mode and its layout are per-column options; callers without
+    // properties get the defaults. See PforEncodeOptions in pfor_internal.h for
+    // mode-1 fallback rules.
+    ::arrow::util::pfor::PforEncodeOptions options;
+    if (properties != nullptr && descr != nullptr) {
+      const PforDeltaMode mode = properties->pfor_options(descr->path()).delta_mode;
+      options.delta_enabled = mode != PforDeltaMode::kDisabled;
+      if (mode == PforDeltaMode::kFastLanes) {
+        options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+      }
+    }
+    switch (type_num) {
+      case Type::INT32:
+        return std::make_unique<PforEncoder<Int32Type>>(descr, pool, options);
+      case Type::INT64:
+        return std::make_unique<PforEncoder<Int64Type>>(descr, pool, options);
+      default:
+        throw ParquetException("PFOR encoder only supports INT32 and INT64");
+    }
+  } else if (encoding == Encoding::PFOR_BYTE_ARRAY) {
+    ::arrow::util::pfor::PforEncodeOptions options;
+    options.delta_enabled = true;
+    options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+    if (properties != nullptr && descr != nullptr) {
+      const PforDeltaMode mode = properties->pfor_options(descr->path()).delta_mode;
+      if (mode == PforDeltaMode::kDisabled) {
+        options.delta_enabled = false;
+        options.packing_mode = ::arrow::util::pfor::PackingMode::kForBitPack;
+      }
+    }
+    switch (type_num) {
+      case Type::BYTE_ARRAY:
+        return std::make_unique<PforByteArrayEncoder>(descr, pool, options);
+      default:
+        throw ParquetException("PFOR_BYTE_ARRAY encoder only supports BYTE_ARRAY");
     }
   } else {
     ParquetException::NYI("Selected encoding is not supported");

@@ -475,7 +475,9 @@ int _kEncodingValues[] = {
    * bit-packing; values that cannot be converted losslessly are stored as
    * exceptions. See Encodings.md for the detailed specification.
    */
-  Encoding::ALP
+  Encoding::ALP,
+  Encoding::PFOR,
+  Encoding::PFOR_BYTE_ARRAY
 };
 const char* _kEncodingNames[] = {
   /**
@@ -545,9 +547,11 @@ const char* _kEncodingNames[] = {
    * bit-packing; values that cannot be converted losslessly are stored as
    * exceptions. See Encodings.md for the detailed specification.
    */
-  "ALP"
+  "ALP",
+  "PFOR",
+  "PFOR_BYTE_ARRAY"
 };
-const std::map<int, const char*> _Encoding_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(10, _kEncodingValues, _kEncodingNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
+const std::map<int, const char*> _Encoding_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(12, _kEncodingValues, _kEncodingNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
 
 std::ostream& operator<<(std::ostream& out, const Encoding::type& val) {
   std::map<int, const char*>::const_iterator it = _Encoding_VALUES_TO_NAMES.find(val);

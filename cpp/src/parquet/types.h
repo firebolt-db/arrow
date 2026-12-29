@@ -540,8 +540,10 @@ struct Encoding {
     RLE_DICTIONARY = 8,
     BYTE_STREAM_SPLIT = 9,
     ALP = 10,
+    PFOR = 11,
+    PFOR_BYTE_ARRAY = 12,
     // Should always be last element (except UNKNOWN)
-    UNDEFINED = 11,
+    UNDEFINED = 13,
     UNKNOWN = 999
   };
 };
