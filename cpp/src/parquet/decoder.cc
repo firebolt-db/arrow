@@ -3099,6 +3099,13 @@ class PforByteArrayDecoder : public TypedDecoderImpl<ByteArrayType> {
                   return Status::Invalid("PFOR_BYTE_ARRAY invalid string offset span");
                 }
                 const int32_t len = end - start;
+                // The builder has room for `total_data_bytes` only, the span from the
+                // batch's first offset to its last. Offsets that are not increasing can
+                // make the values add up to more, and AppendValue does not check.
+                if (ARROW_PREDICT_FALSE(len > remaining_bytes)) {
+                  return Status::Invalid(
+                      "PFOR_BYTE_ARRAY string offsets are not increasing");
+                }
                 RETURN_NOT_OK(
                     helper->AppendValue(raw_data_ + start, len, remaining_bytes));
                 remaining_bytes -= len;

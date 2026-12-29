@@ -1851,12 +1851,18 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
       // Serialize the buffered Dictionary Indices
       FlushBufferedDataPages();
       fallback_ = true;
-      // Only PLAIN encoding is supported for fallback
-      current_encoder_ = MakeEncoder(ParquetType::type_num, Encoding::PLAIN, false,
-                                     descr_, properties_->memory_pool());
+      // The pages after the dictionary take the encoding configured for the column, or
+      // PLAIN when none is configured. (Upstream always falls back to PLAIN.)
+      Encoding::type fallback_encoding = properties_->encoding(descr_->path());
+      if (fallback_encoding == Encoding::UNKNOWN ||
+          IsDictionaryIndexEncoding(fallback_encoding)) {
+        fallback_encoding = Encoding::PLAIN;
+      }
+      current_encoder_ = MakeEncoder(ParquetType::type_num, fallback_encoding, false,
+                                     descr_, properties_->memory_pool(), properties_);
       current_value_encoder_ = dynamic_cast<ValueEncoderType*>(current_encoder_.get());
       current_dict_encoder_ = nullptr;  // not using dict
-      encoding_ = Encoding::PLAIN;
+      encoding_ = fallback_encoding;
     }
   }
 

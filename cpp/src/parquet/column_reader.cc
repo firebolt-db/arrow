@@ -1180,8 +1180,6 @@ class ColumnReaderImplBase {
         case Encoding::PLAIN:
         case Encoding::BYTE_STREAM_SPLIT:
         case Encoding::ALP:
-        case Encoding::PFOR:
-        case Encoding::PFOR_BYTE_ARRAY:
         case Encoding::RLE:
         case Encoding::DELTA_BINARY_PACKED:
         case Encoding::DELTA_BYTE_ARRAY:
@@ -1194,6 +1192,14 @@ class ColumnReaderImplBase {
 
         case Encoding::RLE_DICTIONARY:
           throw ParquetException("Dictionary page must be before data page.");
+
+        // The decoders of the draft encodings come from prototypes that were not
+        // written for untrusted files, so the column reader does not use them.
+        case Encoding::PFOR:
+        case Encoding::PFOR_BYTE_ARRAY:
+          throw ParquetException(
+              "The Arrow column reader does not read the draft encoding " +
+              EncodingToString(encoding) + ".");
 
         default:
           throw ParquetException("Unknown encoding type.");
