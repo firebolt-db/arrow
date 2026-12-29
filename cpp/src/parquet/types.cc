@@ -111,6 +111,7 @@ bool PageCanUseChecksum(PageType::type pageType) {
     case PageType::type::DATA_PAGE:
     case PageType::type::DATA_PAGE_V2:
     case PageType::type::DICTIONARY_PAGE:
+    case PageType::type::SYMBOL_TABLE_PAGE:
       return true;
     default:
       return false;
@@ -288,6 +289,8 @@ std::string EncodingToString(Encoding::type t) {
       return "PFOR";
     case Encoding::PFOR_BYTE_ARRAY:
       return "PFOR_BYTE_ARRAY";
+    case Encoding::FSST:
+      return "FSST";
     default:
       return "UNKNOWN";
   }

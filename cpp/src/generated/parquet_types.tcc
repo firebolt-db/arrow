@@ -2948,6 +2948,83 @@ uint32_t BloomFilterHeader::write(Protocol_* oprot) const {
 }
 
 template <class Protocol_>
+uint32_t SymbolTablePageHeader::read(Protocol_* iprot) {
+
+  ::apache::thrift::protocol::TInputRecursionTracker tracker(*iprot);
+  uint32_t xfer = 0;
+  std::string fname;
+  ::apache::thrift::protocol::TType ftype;
+  int16_t fid;
+
+  xfer += iprot->readStructBegin(fname);
+
+  using ::apache::thrift::protocol::TProtocolException;
+
+  bool isset_type = false;
+  bool isset_is_compressed = false;
+
+  while (true)
+  {
+    xfer += iprot->readFieldBegin(fname, ftype, fid);
+    if (ftype == ::apache::thrift::protocol::T_STOP) {
+      break;
+    }
+    switch (fid)
+    {
+      case 1:
+        if (ftype == ::apache::thrift::protocol::T_I32) {
+          int32_t ecast_symbol_table_type;
+          xfer += iprot->readI32(ecast_symbol_table_type);
+          this->type = static_cast<SymbolTableType::type>(ecast_symbol_table_type);
+          isset_type = true;
+        } else {
+          xfer += iprot->skip(ftype);
+        }
+        break;
+      case 2:
+        if (ftype == ::apache::thrift::protocol::T_BOOL) {
+          xfer += iprot->readBool(this->is_compressed);
+          isset_is_compressed = true;
+        } else {
+          xfer += iprot->skip(ftype);
+        }
+        break;
+      default:
+        xfer += iprot->skip(ftype);
+        break;
+    }
+    xfer += iprot->readFieldEnd();
+  }
+
+  xfer += iprot->readStructEnd();
+
+  if (!isset_type)
+    throw TProtocolException(TProtocolException::INVALID_DATA);
+  if (!isset_is_compressed)
+    throw TProtocolException(TProtocolException::INVALID_DATA);
+  return xfer;
+}
+
+template <class Protocol_>
+uint32_t SymbolTablePageHeader::write(Protocol_* oprot) const {
+  uint32_t xfer = 0;
+  ::apache::thrift::protocol::TOutputRecursionTracker tracker(*oprot);
+  xfer += oprot->writeStructBegin("SymbolTablePageHeader");
+
+  xfer += oprot->writeFieldBegin("type", ::apache::thrift::protocol::T_I32, 1);
+  xfer += oprot->writeI32(static_cast<int32_t>(this->type));
+  xfer += oprot->writeFieldEnd();
+
+  xfer += oprot->writeFieldBegin("is_compressed", ::apache::thrift::protocol::T_BOOL, 2);
+  xfer += oprot->writeBool(this->is_compressed);
+  xfer += oprot->writeFieldEnd();
+
+  xfer += oprot->writeFieldStop();
+  xfer += oprot->writeStructEnd();
+  return xfer;
+}
+
+template <class Protocol_>
 uint32_t PageHeader::read(Protocol_* iprot) {
 
   uint32_t xfer = 0;
@@ -3037,6 +3114,14 @@ uint32_t PageHeader::read(Protocol_* iprot) {
           xfer += iprot->skip(ftype);
         }
         break;
+      case 9:
+        if (ftype == ::apache::thrift::protocol::T_STRUCT) {
+          xfer += this->symbol_table_page_header.read(iprot);
+          this->__isset.symbol_table_page_header = true;
+        } else {
+          xfer += iprot->skip(ftype);
+        }
+        break;
       default:
         xfer += iprot->skip(ftype);
         break;
@@ -3095,6 +3180,11 @@ uint32_t PageHeader::write(Protocol_* oprot) const {
   if (this->__isset.data_page_header_v2) {
     xfer += oprot->writeFieldBegin("data_page_header_v2", ::apache::thrift::protocol::T_STRUCT, 8);
     xfer += this->data_page_header_v2.write(oprot);
+    xfer += oprot->writeFieldEnd();
+  }
+  if (this->__isset.symbol_table_page_header) {
+    xfer += oprot->writeFieldBegin("symbol_table_page_header", ::apache::thrift::protocol::T_STRUCT, 9);
+    xfer += this->symbol_table_page_header.write(oprot);
     xfer += oprot->writeFieldEnd();
   }
   xfer += oprot->writeFieldStop();
@@ -3578,6 +3668,22 @@ uint32_t ColumnMetaData::read(Protocol_* iprot) {
           xfer += iprot->skip(ftype);
         }
         break;
+      case 18:
+        if (ftype == ::apache::thrift::protocol::T_I64) {
+          xfer += iprot->readI64(this->symbol_table_page_offset);
+          this->__isset.symbol_table_page_offset = true;
+        } else {
+          xfer += iprot->skip(ftype);
+        }
+        break;
+      case 19:
+        if (ftype == ::apache::thrift::protocol::T_I32) {
+          xfer += iprot->readI32(this->symbol_table_page_length);
+          this->__isset.symbol_table_page_length = true;
+        } else {
+          xfer += iprot->skip(ftype);
+        }
+        break;
       default:
         xfer += iprot->skip(ftype);
         break;
@@ -3718,6 +3824,16 @@ uint32_t ColumnMetaData::write(Protocol_* oprot) const {
   if (this->__isset.geospatial_statistics) {
     xfer += oprot->writeFieldBegin("geospatial_statistics", ::apache::thrift::protocol::T_STRUCT, 17);
     xfer += this->geospatial_statistics.write(oprot);
+    xfer += oprot->writeFieldEnd();
+  }
+  if (this->__isset.symbol_table_page_offset) {
+    xfer += oprot->writeFieldBegin("symbol_table_page_offset", ::apache::thrift::protocol::T_I64, 18);
+    xfer += oprot->writeI64(this->symbol_table_page_offset);
+    xfer += oprot->writeFieldEnd();
+  }
+  if (this->__isset.symbol_table_page_length) {
+    xfer += oprot->writeFieldBegin("symbol_table_page_length", ::apache::thrift::protocol::T_I32, 19);
+    xfer += oprot->writeI32(this->symbol_table_page_length);
     xfer += oprot->writeFieldEnd();
   }
   xfer += oprot->writeFieldStop();

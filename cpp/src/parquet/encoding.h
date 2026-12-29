@@ -37,6 +37,10 @@ namespace parquet {
 
 class WriterProperties;
 
+namespace symbol_table {
+struct SymbolTableOptions;
+}  // namespace symbol_table
+
 template <typename DType>
 class TypedEncoder;
 
@@ -163,6 +167,32 @@ class Encoder {
   virtual int64_t EstimatedDataEncodedSize() = 0;
   virtual std::shared_ptr<Buffer> FlushValues() = 0;
   virtual Encoding::type encoding() const = 0;
+
+  /// The encoding used by the most recently flushed data page.  This can
+  /// differ from encoding() for encoders, such as FSST, that can fall back to
+  /// PLAIN on a page-by-page basis.
+  virtual Encoding::type page_encoding() const { return encoding(); }
+
+  /// The serialized shared symbol table, when this encoder has produced an
+  /// FSST page.
+  virtual std::shared_ptr<Buffer> fsst_symbol_table() const { return nullptr; }
+  virtual SymbolTableType::type fsst_symbol_table_type() const {
+    return SymbolTableType::UNDEFINED;
+  }
+
+  /// Whether an FSST encoder has collected its configured training pages and
+  /// produced the shared symbol table.
+  virtual bool fsst_training_complete() const { return true; }
+
+  /// Complete FSST training with the pages collected so far.  Used when a
+  /// column chunk ends before its configured training-page count is reached.
+  virtual void FinishFsstTraining() {}
+
+  /// Number of data pages retained until the shared FSST table is trained.
+  virtual size_t num_buffered_fsst_pages() const { return 0; }
+
+  /// Encode and remove the oldest retained FSST data page.
+  virtual std::shared_ptr<Buffer> FlushBufferedFsstPage() { return nullptr; }
 
   virtual void Put(const ::arrow::Array& values) = 0;
 
@@ -454,6 +484,11 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
                                      bool use_dictionary, const ColumnDescriptor* descr,
                                      ::arrow::MemoryPool* pool,
                                      const WriterProperties* properties);
+
+PARQUET_EXPORT
+std::unique_ptr<Encoder> MakeFsstEncoder(
+    const ColumnDescriptor* descr, FsstOffsetEncoding::type offset_encoding,
+    ::arrow::MemoryPool* pool, const symbol_table::SymbolTableOptions& options);
 
 template <typename DType>
 std::unique_ptr<typename EncodingTraits<DType>::Encoder> MakeTypedEncoder(

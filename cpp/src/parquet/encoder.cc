@@ -49,6 +49,7 @@
 #include "arrow/visit_data_inline.h"
 
 #include "parquet/exception.h"
+#include "parquet/static_symbol_table.h"
 #include "parquet/platform.h"
 #include "parquet/properties.h"
 #include "parquet/schema.h"
@@ -1402,6 +1403,295 @@ void DeltaBitPackEncoder<DType>::PutSpaced(const T* src, int num_values,
 }
 
 // ----------------------------------------------------------------------
+// FSST encoder: the static symbol table encoding, see static_symbol_table.h.
+
+class FsstEncoder final : public EncoderImpl, virtual public TypedEncoder<ByteArrayType> {
+ public:
+  FsstEncoder(const ColumnDescriptor* descr, FsstOffsetEncoding::type offset_encoding,
+              MemoryPool* pool, const symbol_table::SymbolTableOptions& options)
+      : EncoderImpl(descr, Encoding::FSST, pool),
+        offset_encoding_(offset_encoding),
+        options_(options) {
+    if (offset_encoding != FsstOffsetEncoding::PLAIN &&
+        offset_encoding != FsstOffsetEncoding::DELTA_BINARY_PACKED) {
+      throw ParquetException("Unsupported FSST offset encoding");
+    }
+  }
+
+  using TypedEncoder<ByteArrayType>::Put;
+
+  int64_t EstimatedDataEncodedSize() override {
+    return kPageHeaderSize +
+           static_cast<int64_t>(current_page_.num_rows()) * sizeof(int32_t) +
+           static_cast<int64_t>(current_page_.bytes.size());
+  }
+
+  std::shared_ptr<Buffer> FlushValues() override;
+
+  Encoding::type page_encoding() const override { return page_encoding_; }
+
+  std::shared_ptr<Buffer> fsst_symbol_table() const override {
+    return symbol_table_body_;
+  }
+
+  SymbolTableType::type fsst_symbol_table_type() const override {
+    return symbol_table::SymbolTableTypeOf(options_.trainer);
+  }
+
+  bool fsst_training_complete() const override { return symbol_table_ != nullptr; }
+
+  void FinishFsstTraining() override;
+
+  size_t num_buffered_fsst_pages() const override {
+    return pages_held_for_training_.size() - next_held_page_index_;
+  }
+
+  std::shared_ptr<Buffer> FlushBufferedFsstPage() override;
+
+  void Put(const ByteArray* src, int num_values) override {
+    if (num_values < 0 ||
+        static_cast<uint64_t>(current_page_.num_rows()) +
+                static_cast<uint64_t>(num_values) >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      throw ParquetException("FSST data page contains too many values");
+    }
+    for (int i = 0; i < num_values; ++i) {
+      if (src[i].len != 0 && src[i].ptr == nullptr) {
+        throw ParquetException("FSST input value has a null data pointer");
+      }
+      // The offsets of a page are 32 bit numbers, and PLAIN, the encoding a page
+      // falls back to, cannot store more either.
+      if (current_page_.bytes.size() + static_cast<uint64_t>(src[i].len) >
+          static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw ParquetException("FSST input data exceeds INT32_MAX");
+      }
+      current_page_.bytes.insert(current_page_.bytes.end(), src[i].ptr,
+                                 src[i].ptr + src[i].len);
+      current_page_.offsets.push_back(static_cast<uint32_t>(current_page_.bytes.size()));
+      unencoded_byte_array_data_bytes_ += src[i].len;
+    }
+  }
+
+  void PutSpaced(const ByteArray* src, int num_values, const uint8_t* valid_bits,
+                 int64_t valid_bits_offset) override {
+    if (valid_bits == nullptr) {
+      Put(src, num_values);
+      return;
+    }
+    for (int i = 0; i < num_values; ++i) {
+      if (::arrow::bit_util::GetBit(valid_bits, valid_bits_offset + i)) {
+        Put(src + i, 1);
+      }
+    }
+  }
+
+  void Put(const ::arrow::Array& values) override {
+    AssertVarLengthBinary(values);
+    auto append = [&](std::string_view value) {
+      if (ARROW_PREDICT_FALSE(value.size() > kMaxByteArraySize)) {
+        return Status::Invalid(
+            "Parquet cannot store strings with size 2GB or more, got: ", value.size());
+      }
+      ByteArray parquet_value(static_cast<uint32_t>(value.size()),
+                              reinterpret_cast<const uint8_t*>(value.data()));
+      Put(&parquet_value, 1);
+      return Status::OK();
+    };
+    auto append_null = []() { return Status::OK(); };
+    Status status;
+    if (::arrow::is_binary_like(values.type_id())) {
+      status = ::arrow::VisitArraySpanInline<typename ::arrow::BinaryArray::TypeClass>(
+          *values.data(), append, append_null);
+    } else if (::arrow::is_large_binary_like(values.type_id())) {
+      status =
+          ::arrow::VisitArraySpanInline<typename ::arrow::LargeBinaryArray::TypeClass>(
+              *values.data(), append, append_null);
+    } else {
+      status =
+          ::arrow::VisitArraySpanInline<typename ::arrow::BinaryViewArray::TypeClass>(
+              *values.data(), append, append_null);
+    }
+    PARQUET_THROW_NOT_OK(status);
+  }
+
+ private:
+  /// The byte length of the header of a data page body.
+  static constexpr int64_t kPageHeaderSize = 9;
+
+  /// The values of one data page that are not encoded yet.
+  struct RawPage {
+    /// The bytes of all values, one after the other.
+    std::vector<uint8_t> bytes;
+    /// Value i is bytes[offsets[i]..offsets[i + 1]).
+    std::vector<uint32_t> offsets{0};
+
+    size_t num_rows() const { return offsets.size() - 1; }
+  };
+
+  /// The body of a data page for these values: the symbol table layout, or PLAIN when
+  /// that is not larger. Sets page_encoding_ to the encoding used.
+  std::shared_ptr<Buffer> EncodePage(const RawPage& page);
+  std::shared_ptr<Buffer> EncodePlain(const RawPage& page) const;
+
+  const FsstOffsetEncoding::type offset_encoding_;
+  const symbol_table::SymbolTableOptions options_;
+  /// The encoding of the page that the last flush call returned.
+  Encoding::type page_encoding_ = Encoding::FSST;
+  /// Null until the table is trained.
+  std::shared_ptr<symbol_table::StaticSymbolTable> symbol_table_;
+  /// The body of the symbol table page. Null until the table is trained.
+  std::shared_ptr<Buffer> symbol_table_body_;
+  /// The values added since the last FlushValues call.
+  RawPage current_page_;
+  /// The pages flushed before the table was trained. The table is trained on them,
+  /// then FlushBufferedFsstPage encodes them one by one, oldest first.
+  std::vector<RawPage> pages_held_for_training_;
+  /// The sum of bytes.size() over pages_held_for_training_.
+  int64_t held_value_bytes_ = 0;
+  /// The next page of pages_held_for_training_ that FlushBufferedFsstPage encodes.
+  size_t next_held_page_index_ = 0;
+};
+
+std::shared_ptr<Buffer> FsstEncoder::EncodePlain(const RawPage& page) const {
+  const size_t num_rows = page.num_rows();
+  PARQUET_ASSIGN_OR_THROW(
+      std::shared_ptr<ResizableBuffer> output,
+      ::arrow::AllocateResizableBuffer(
+          static_cast<int64_t>(page.bytes.size() + num_rows * sizeof(uint32_t)), pool_));
+  uint8_t* out = output->mutable_data();
+  for (size_t row = 0; row < num_rows; ++row) {
+    const uint32_t length = page.offsets[row + 1] - page.offsets[row];
+    ::arrow::util::SafeStore(out, ::arrow::bit_util::ToLittleEndian(length));
+    out += sizeof(uint32_t);
+    if (length != 0) {
+      std::memcpy(out, page.bytes.data() + page.offsets[row], length);
+      out += length;
+    }
+  }
+  return output;
+}
+
+std::shared_ptr<Buffer> FsstEncoder::FlushValues() {
+  RawPage page = std::move(current_page_);
+  current_page_ = RawPage{};
+  if (symbol_table_ != nullptr) {
+    return EncodePage(page);
+  }
+  // The table is not trained yet. The column writer keeps the levels of this page
+  // and asks for its values with FlushBufferedFsstPage once the table exists.
+  held_value_bytes_ += static_cast<int64_t>(page.bytes.size());
+  pages_held_for_training_.push_back(std::move(page));
+  if (held_value_bytes_ >= options_.training_data_bytes) {
+    FinishFsstTraining();
+  }
+  return nullptr;
+}
+
+void FsstEncoder::FinishFsstTraining() {
+  if (symbol_table_ != nullptr) {
+    return;
+  }
+  // The trainers take one buffer, so the held pages are copied into one. The row
+  // offsets are 32 bit numbers: training stops at the page that would pass 4 GiB.
+  RawPage training_rows;
+  for (const RawPage& page : pages_held_for_training_) {
+    if (training_rows.bytes.size() + page.bytes.size() >
+        std::numeric_limits<uint32_t>::max()) {
+      break;
+    }
+    const auto first_offset = static_cast<uint32_t>(training_rows.bytes.size());
+    training_rows.bytes.insert(training_rows.bytes.end(), page.bytes.begin(),
+                               page.bytes.end());
+    for (size_t row = 0; row < page.num_rows(); ++row) {
+      training_rows.offsets.push_back(first_offset + page.offsets[row + 1]);
+    }
+  }
+  symbol_table_ = symbol_table::StaticSymbolTable::Train(
+      options_, training_rows.bytes.data(), training_rows.offsets.data(),
+      training_rows.num_rows());
+  symbol_table_body_ = symbol_table_->Serialize(pool_);
+}
+
+std::shared_ptr<Buffer> FsstEncoder::FlushBufferedFsstPage() {
+  if (symbol_table_ == nullptr) {
+    throw ParquetException("FSST symbol table has not been trained");
+  }
+  if (next_held_page_index_ >= pages_held_for_training_.size()) {
+    throw ParquetException("FSST encoder has no buffered data page");
+  }
+  auto output = EncodePage(pages_held_for_training_[next_held_page_index_]);
+  // Free the raw values of the page at once; a chunk can hold many pages.
+  pages_held_for_training_[next_held_page_index_] = RawPage{};
+  ++next_held_page_index_;
+  if (next_held_page_index_ == pages_held_for_training_.size()) {
+    pages_held_for_training_.clear();
+    next_held_page_index_ = 0;
+    held_value_bytes_ = 0;
+  }
+  return output;
+}
+
+std::shared_ptr<Buffer> FsstEncoder::EncodePage(const RawPage& page) {
+  const size_t num_rows = page.num_rows();
+  const int64_t plain_size =
+      static_cast<int64_t>(page.bytes.size() + num_rows * sizeof(uint32_t));
+  // Code bytes longer than this cannot give a page smaller than PLAIN.
+  const size_t max_code_bytes =
+      static_cast<size_t>(std::max<int64_t>(plain_size - kPageHeaderSize, 0));
+  std::vector<int32_t> end_offsets;
+  std::vector<uint8_t> code_bytes;
+  if (!symbol_table_->EncodeRows(page.bytes.data(), page.offsets.data(), num_rows,
+                                 max_code_bytes, &end_offsets, &code_bytes)) {
+    page_encoding_ = Encoding::PLAIN;
+    return EncodePlain(page);
+  }
+
+  std::shared_ptr<Buffer> encoded_offsets;
+  if (offset_encoding_ == FsstOffsetEncoding::PLAIN || end_offsets.empty()) {
+    PARQUET_ASSIGN_OR_THROW(
+        auto offsets,
+        ::arrow::AllocateBuffer(end_offsets.size() * sizeof(int32_t), pool_));
+    for (size_t i = 0; i < end_offsets.size(); ++i) {
+      ::arrow::util::SafeStore(offsets->mutable_data() + i * sizeof(int32_t),
+                               ::arrow::bit_util::ToLittleEndian(end_offsets[i]));
+    }
+    encoded_offsets = std::move(offsets);
+  } else {
+    DeltaBitPackEncoder<Int32Type> offset_encoder(nullptr, pool_);
+    offset_encoder.Put(end_offsets.data(), static_cast<int>(end_offsets.size()));
+    encoded_offsets = offset_encoder.FlushValues();
+  }
+  const int64_t encoded_size = kPageHeaderSize + encoded_offsets->size() +
+                               static_cast<int64_t>(code_bytes.size());
+  if (encoded_size >= plain_size) {
+    page_encoding_ = Encoding::PLAIN;
+    return EncodePlain(page);
+  }
+
+  PARQUET_ASSIGN_OR_THROW(std::shared_ptr<ResizableBuffer> output,
+                          ::arrow::AllocateResizableBuffer(encoded_size, pool_));
+  uint8_t* out = output->mutable_data();
+  // An empty offset array is always written as PLAIN, see above.
+  *out++ = static_cast<uint8_t>(end_offsets.empty() ? FsstOffsetEncoding::PLAIN
+                                                    : offset_encoding_);
+  ::arrow::util::SafeStore(
+      out, ::arrow::bit_util::ToLittleEndian(static_cast<int32_t>(num_rows)));
+  out += sizeof(int32_t);
+  ::arrow::util::SafeStore(out, ::arrow::bit_util::ToLittleEndian(
+                                    static_cast<int32_t>(encoded_offsets->size())));
+  out += sizeof(int32_t);
+  if (encoded_offsets->size() != 0) {
+    std::memcpy(out, encoded_offsets->data(), encoded_offsets->size());
+    out += encoded_offsets->size();
+  }
+  if (!code_bytes.empty()) {
+    std::memcpy(out, code_bytes.data(), code_bytes.size());
+  }
+  page_encoding_ = Encoding::FSST;
+  return output;
+}
+
+// ----------------------------------------------------------------------
 // DELTA_LENGTH_BYTE_ARRAY encoder
 
 class DeltaLengthByteArrayEncoder : public EncoderImpl,
@@ -2106,6 +2396,15 @@ class PforByteArrayEncoder : public EncoderImpl,
 
 // ----------------------------------------------------------------------
 // Factory function
+
+std::unique_ptr<Encoder> MakeFsstEncoder(
+    const ColumnDescriptor* descr, FsstOffsetEncoding::type offset_encoding,
+    MemoryPool* pool, const symbol_table::SymbolTableOptions& options) {
+  if (descr == nullptr || descr->physical_type() != Type::BYTE_ARRAY) {
+    throw ParquetException("FSST encoder only supports BYTE_ARRAY");
+  }
+  return std::make_unique<FsstEncoder>(descr, offset_encoding, pool, options);
+}
 
 std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encoding,
                                      bool use_dictionary, const ColumnDescriptor* descr,

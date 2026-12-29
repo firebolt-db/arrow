@@ -477,7 +477,8 @@ int _kEncodingValues[] = {
    */
   Encoding::ALP,
   Encoding::PFOR,
-  Encoding::PFOR_BYTE_ARRAY
+  Encoding::PFOR_BYTE_ARRAY,
+  Encoding::FSST
 };
 const char* _kEncodingNames[] = {
   /**
@@ -549,9 +550,10 @@ const char* _kEncodingNames[] = {
    */
   "ALP",
   "PFOR",
-  "PFOR_BYTE_ARRAY"
+  "PFOR_BYTE_ARRAY",
+  "FSST"
 };
-const std::map<int, const char*> _Encoding_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(12, _kEncodingValues, _kEncodingNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
+const std::map<int, const char*> _Encoding_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(13, _kEncodingValues, _kEncodingNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
 
 std::ostream& operator<<(std::ostream& out, const Encoding::type& val) {
   std::map<int, const char*>::const_iterator it = _Encoding_VALUES_TO_NAMES.find(val);
@@ -617,15 +619,17 @@ int _kPageTypeValues[] = {
   PageType::DATA_PAGE,
   PageType::INDEX_PAGE,
   PageType::DICTIONARY_PAGE,
-  PageType::DATA_PAGE_V2
+  PageType::DATA_PAGE_V2,
+  PageType::SYMBOL_TABLE_PAGE
 };
 const char* _kPageTypeNames[] = {
   "DATA_PAGE",
   "INDEX_PAGE",
   "DICTIONARY_PAGE",
-  "DATA_PAGE_V2"
+  "DATA_PAGE_V2",
+  "SYMBOL_TABLE_PAGE"
 };
-const std::map<int, const char*> _PageType_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(4, _kPageTypeValues, _kPageTypeNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
+const std::map<int, const char*> _PageType_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(5, _kPageTypeValues, _kPageTypeNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
 
 std::ostream& operator<<(std::ostream& out, const PageType::type& val) {
   std::map<int, const char*>::const_iterator it = _PageType_VALUES_TO_NAMES.find(val);
@@ -640,6 +644,37 @@ std::ostream& operator<<(std::ostream& out, const PageType::type& val) {
 std::string to_string(const PageType::type& val) {
   std::map<int, const char*>::const_iterator it = _PageType_VALUES_TO_NAMES.find(val);
   if (it != _PageType_VALUES_TO_NAMES.end()) {
+    return std::string(it->second);
+  } else {
+    return std::to_string(static_cast<int>(val));
+  }
+}
+
+int _kSymbolTableTypeValues[] = {
+  SymbolTableType::FSST,
+  SymbolTableType::FSST_12,
+  SymbolTableType::FSST_16
+};
+const char* _kSymbolTableTypeNames[] = {
+  "FSST",
+  "FSST_12",
+  "FSST_16"
+};
+const std::map<int, const char*> _SymbolTableType_VALUES_TO_NAMES(::apache::thrift::TEnumIterator(3, _kSymbolTableTypeValues, _kSymbolTableTypeNames), ::apache::thrift::TEnumIterator(-1, nullptr, nullptr));
+
+std::ostream& operator<<(std::ostream& out, const SymbolTableType::type& val) {
+  std::map<int, const char*>::const_iterator it = _SymbolTableType_VALUES_TO_NAMES.find(val);
+  if (it != _SymbolTableType_VALUES_TO_NAMES.end()) {
+    out << it->second;
+  } else {
+    out << static_cast<int>(val);
+  }
+  return out;
+}
+
+std::string to_string(const SymbolTableType::type& val) {
+  std::map<int, const char*>::const_iterator it = _SymbolTableType_VALUES_TO_NAMES.find(val);
+  if (it != _SymbolTableType_VALUES_TO_NAMES.end()) {
     return std::string(it->second);
   } else {
     return std::to_string(static_cast<int>(val));
@@ -3633,6 +3668,70 @@ void BloomFilterHeader::printTo(std::ostream& out) const {
 }
 
 
+SymbolTablePageHeader::~SymbolTablePageHeader() noexcept {
+}
+
+SymbolTablePageHeader::SymbolTablePageHeader() noexcept
+   : type(static_cast<SymbolTableType::type>(0)),
+     is_compressed(0) {
+}
+
+void SymbolTablePageHeader::__set_type(const SymbolTableType::type val) {
+  this->type = val;
+}
+
+void SymbolTablePageHeader::__set_is_compressed(const bool val) {
+  this->is_compressed = val;
+}
+std::ostream& operator<<(std::ostream& out, const SymbolTablePageHeader& obj)
+{
+  obj.printTo(out);
+  return out;
+}
+
+
+void swap(SymbolTablePageHeader &a, SymbolTablePageHeader &b) noexcept {
+  using ::std::swap;
+  swap(a.type, b.type);
+  swap(a.is_compressed, b.is_compressed);
+}
+
+bool SymbolTablePageHeader::operator==(const SymbolTablePageHeader & rhs) const
+{
+  if (!(type == rhs.type))
+    return false;
+  if (!(is_compressed == rhs.is_compressed))
+    return false;
+  return true;
+}
+
+SymbolTablePageHeader::SymbolTablePageHeader(const SymbolTablePageHeader& other_symbol_table_180) noexcept {
+  type = other_symbol_table_180.type;
+  is_compressed = other_symbol_table_180.is_compressed;
+}
+SymbolTablePageHeader::SymbolTablePageHeader(SymbolTablePageHeader&& other_symbol_table_181) noexcept {
+  type = other_symbol_table_181.type;
+  is_compressed = other_symbol_table_181.is_compressed;
+}
+SymbolTablePageHeader& SymbolTablePageHeader::operator=(const SymbolTablePageHeader& other_symbol_table_182) noexcept {
+  type = other_symbol_table_182.type;
+  is_compressed = other_symbol_table_182.is_compressed;
+  return *this;
+}
+SymbolTablePageHeader& SymbolTablePageHeader::operator=(SymbolTablePageHeader&& other_symbol_table_183) noexcept {
+  type = other_symbol_table_183.type;
+  is_compressed = other_symbol_table_183.is_compressed;
+  return *this;
+}
+void SymbolTablePageHeader::printTo(std::ostream& out) const {
+  using ::apache::thrift::to_string;
+  out << "SymbolTablePageHeader(";
+  out << "type=" << to_string(type);
+  out << ", " << "is_compressed=" << to_string(is_compressed);
+  out << ")";
+}
+
+
 PageHeader::~PageHeader() noexcept {
 }
 
@@ -3679,6 +3778,10 @@ void PageHeader::__set_data_page_header_v2(const DataPageHeaderV2& val) {
   this->data_page_header_v2 = val;
 __isset.data_page_header_v2 = true;
 }
+void PageHeader::__set_symbol_table_page_header(const SymbolTablePageHeader& val) {
+  this->symbol_table_page_header = val;
+__isset.symbol_table_page_header = true;
+}
 std::ostream& operator<<(std::ostream& out, const PageHeader& obj)
 {
   obj.printTo(out);
@@ -3696,6 +3799,7 @@ void swap(PageHeader &a, PageHeader &b) noexcept {
   swap(a.index_page_header, b.index_page_header);
   swap(a.dictionary_page_header, b.dictionary_page_header);
   swap(a.data_page_header_v2, b.data_page_header_v2);
+  swap(a.symbol_table_page_header, b.symbol_table_page_header);
   swap(a.__isset, b.__isset);
 }
 
@@ -3727,6 +3831,10 @@ bool PageHeader::operator==(const PageHeader & rhs) const
     return false;
   else if (__isset.data_page_header_v2 && !(data_page_header_v2 == rhs.data_page_header_v2))
     return false;
+  if (__isset.symbol_table_page_header != rhs.__isset.symbol_table_page_header)
+    return false;
+  else if (__isset.symbol_table_page_header && !(symbol_table_page_header == rhs.symbol_table_page_header))
+    return false;
   return true;
 }
 
@@ -3739,6 +3847,7 @@ PageHeader::PageHeader(const PageHeader& other184) {
   index_page_header = other184.index_page_header;
   dictionary_page_header = other184.dictionary_page_header;
   data_page_header_v2 = other184.data_page_header_v2;
+  symbol_table_page_header = other184.symbol_table_page_header;
   __isset = other184.__isset;
 }
 PageHeader::PageHeader(PageHeader&& other185) noexcept {
@@ -3750,6 +3859,7 @@ PageHeader::PageHeader(PageHeader&& other185) noexcept {
   index_page_header = std::move(other185.index_page_header);
   dictionary_page_header = std::move(other185.dictionary_page_header);
   data_page_header_v2 = std::move(other185.data_page_header_v2);
+  symbol_table_page_header = std::move(other185.symbol_table_page_header);
   __isset = other185.__isset;
 }
 PageHeader& PageHeader::operator=(const PageHeader& other186) {
@@ -3761,6 +3871,7 @@ PageHeader& PageHeader::operator=(const PageHeader& other186) {
   index_page_header = other186.index_page_header;
   dictionary_page_header = other186.dictionary_page_header;
   data_page_header_v2 = other186.data_page_header_v2;
+  symbol_table_page_header = other186.symbol_table_page_header;
   __isset = other186.__isset;
   return *this;
 }
@@ -3773,6 +3884,7 @@ PageHeader& PageHeader::operator=(PageHeader&& other187) noexcept {
   index_page_header = std::move(other187.index_page_header);
   dictionary_page_header = std::move(other187.dictionary_page_header);
   data_page_header_v2 = std::move(other187.data_page_header_v2);
+  symbol_table_page_header = std::move(other187.symbol_table_page_header);
   __isset = other187.__isset;
   return *this;
 }
@@ -3787,6 +3899,7 @@ void PageHeader::printTo(std::ostream& out) const {
   out << ", " << "index_page_header="; (__isset.index_page_header ? (out << to_string(index_page_header)) : (out << "<null>"));
   out << ", " << "dictionary_page_header="; (__isset.dictionary_page_header ? (out << to_string(dictionary_page_header)) : (out << "<null>"));
   out << ", " << "data_page_header_v2="; (__isset.data_page_header_v2 ? (out << to_string(data_page_header_v2)) : (out << "<null>"));
+  out << ", " << "symbol_table_page_header="; (__isset.symbol_table_page_header ? (out << to_string(symbol_table_page_header)) : (out << "<null>"));
   out << ")";
 }
 
@@ -4030,7 +4143,9 @@ ColumnMetaData::ColumnMetaData() noexcept
      index_page_offset(0),
      dictionary_page_offset(0),
      bloom_filter_offset(0),
-     bloom_filter_length(0) {
+     bloom_filter_length(0),
+     symbol_table_page_offset(0),
+     symbol_table_page_length(0) {
 }
 
 void ColumnMetaData::__set_type(const Type::type val) {
@@ -4109,6 +4224,16 @@ void ColumnMetaData::__set_geospatial_statistics(const GeospatialStatistics& val
   this->geospatial_statistics = val;
 __isset.geospatial_statistics = true;
 }
+
+void ColumnMetaData::__set_symbol_table_page_offset(const int64_t val) {
+  this->symbol_table_page_offset = val;
+__isset.symbol_table_page_offset = true;
+}
+
+void ColumnMetaData::__set_symbol_table_page_length(const int32_t val) {
+  this->symbol_table_page_length = val;
+__isset.symbol_table_page_length = true;
+}
 std::ostream& operator<<(std::ostream& out, const ColumnMetaData& obj)
 {
   obj.printTo(out);
@@ -4135,6 +4260,8 @@ void swap(ColumnMetaData &a, ColumnMetaData &b) noexcept {
   swap(a.bloom_filter_length, b.bloom_filter_length);
   swap(a.size_statistics, b.size_statistics);
   swap(a.geospatial_statistics, b.geospatial_statistics);
+  swap(a.symbol_table_page_offset, b.symbol_table_page_offset);
+  swap(a.symbol_table_page_length, b.symbol_table_page_length);
   swap(a.__isset, b.__isset);
 }
 
@@ -4192,6 +4319,14 @@ bool ColumnMetaData::operator==(const ColumnMetaData & rhs) const
     return false;
   else if (__isset.geospatial_statistics && !(geospatial_statistics == rhs.geospatial_statistics))
     return false;
+  if (__isset.symbol_table_page_offset != rhs.__isset.symbol_table_page_offset)
+    return false;
+  else if (__isset.symbol_table_page_offset && !(symbol_table_page_offset == rhs.symbol_table_page_offset))
+    return false;
+  if (__isset.symbol_table_page_length != rhs.__isset.symbol_table_page_length)
+    return false;
+  else if (__isset.symbol_table_page_length && !(symbol_table_page_length == rhs.symbol_table_page_length))
+    return false;
   return true;
 }
 
@@ -4213,6 +4348,8 @@ ColumnMetaData::ColumnMetaData(const ColumnMetaData& other229) {
   bloom_filter_length = other229.bloom_filter_length;
   size_statistics = other229.size_statistics;
   geospatial_statistics = other229.geospatial_statistics;
+  symbol_table_page_offset = other229.symbol_table_page_offset;
+  symbol_table_page_length = other229.symbol_table_page_length;
   __isset = other229.__isset;
 }
 ColumnMetaData::ColumnMetaData(ColumnMetaData&& other230) noexcept {
@@ -4233,6 +4370,8 @@ ColumnMetaData::ColumnMetaData(ColumnMetaData&& other230) noexcept {
   bloom_filter_length = other230.bloom_filter_length;
   size_statistics = std::move(other230.size_statistics);
   geospatial_statistics = std::move(other230.geospatial_statistics);
+  symbol_table_page_offset = other230.symbol_table_page_offset;
+  symbol_table_page_length = other230.symbol_table_page_length;
   __isset = other230.__isset;
 }
 ColumnMetaData& ColumnMetaData::operator=(const ColumnMetaData& other231) {
@@ -4253,6 +4392,8 @@ ColumnMetaData& ColumnMetaData::operator=(const ColumnMetaData& other231) {
   bloom_filter_length = other231.bloom_filter_length;
   size_statistics = other231.size_statistics;
   geospatial_statistics = other231.geospatial_statistics;
+  symbol_table_page_offset = other231.symbol_table_page_offset;
+  symbol_table_page_length = other231.symbol_table_page_length;
   __isset = other231.__isset;
   return *this;
 }
@@ -4274,6 +4415,8 @@ ColumnMetaData& ColumnMetaData::operator=(ColumnMetaData&& other232) noexcept {
   bloom_filter_length = other232.bloom_filter_length;
   size_statistics = std::move(other232.size_statistics);
   geospatial_statistics = std::move(other232.geospatial_statistics);
+  symbol_table_page_offset = other232.symbol_table_page_offset;
+  symbol_table_page_length = other232.symbol_table_page_length;
   __isset = other232.__isset;
   return *this;
 }
@@ -4297,6 +4440,8 @@ void ColumnMetaData::printTo(std::ostream& out) const {
   out << ", " << "bloom_filter_length="; (__isset.bloom_filter_length ? (out << to_string(bloom_filter_length)) : (out << "<null>"));
   out << ", " << "size_statistics="; (__isset.size_statistics ? (out << to_string(size_statistics)) : (out << "<null>"));
   out << ", " << "geospatial_statistics="; (__isset.geospatial_statistics ? (out << to_string(geospatial_statistics)) : (out << "<null>"));
+  out << ", " << "symbol_table_page_offset="; (__isset.symbol_table_page_offset ? (out << to_string(symbol_table_page_offset)) : (out << "<null>"));
+  out << ", " << "symbol_table_page_length="; (__isset.symbol_table_page_length ? (out << to_string(symbol_table_page_length)) : (out << "<null>"));
   out << ")";
 }
 

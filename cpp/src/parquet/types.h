@@ -542,8 +542,10 @@ struct Encoding {
     ALP = 10,
     PFOR = 11,
     PFOR_BYTE_ARRAY = 12,
+    // The static symbol table encoding of BYTE_ARRAY values (FSST and OnPair tables).
+    FSST = 13,
     // Should always be last element (except UNKNOWN)
-    UNDEFINED = 13,
+    UNDEFINED = 14,
     UNKNOWN = 999
   };
 };
@@ -601,9 +603,27 @@ struct PageType {
     INDEX_PAGE,
     DICTIONARY_PAGE,
     DATA_PAGE_V2,
+    SYMBOL_TABLE_PAGE,
     // Should always be last element
     UNDEFINED
   };
+};
+
+// Mirrors parquet::SymbolTableType. Gives the width of the codes of a symbol table
+// page; see static_symbol_table.h.
+struct SymbolTableType {
+  enum type {
+    FSST = 0,
+    FSST_12 = 1,
+    FSST_16 = 2,
+    // Should always be last element
+    UNDEFINED = 3
+  };
+};
+
+// Values stored in the one-byte FSST data page header.
+struct FsstOffsetEncoding {
+  enum type { PLAIN = 0, DELTA_BINARY_PACKED = 1, UNDEFINED = 2 };
 };
 
 bool PageCanUseChecksum(PageType::type pageType);
