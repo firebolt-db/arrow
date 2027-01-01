@@ -62,6 +62,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,8 @@
 #include "parquet/types.h"
 
 namespace parquet::symbol_table {
+
+class GreedyTokenizer;
 
 /// The longest symbol a table may hold, in bytes.
 constexpr size_t kMaxSymbolLength = 16;
@@ -162,15 +165,22 @@ class PARQUET_EXPORT StaticSymbolTable {
                   std::vector<uint8_t>* code_bytes) const;
 
  private:
-  struct Tokenizer;
-
   StaticSymbolTable(SymbolTableType::type type, std::vector<std::string> symbols);
+
+  /// Returns the tokenizer, and builds it on the first call. A reader never
+  /// encodes, so it does not pay for the tokenizer.
+  const GreedyTokenizer& tokenizer() const;
 
   SymbolTableType::type type_;
   std::vector<std::string> symbols_;
+  /// Only for 8 bit tables: the bytes that have no symbol, in ascending order.
+  /// The tokenizer has the token id symbols_.size() + i for escaped_bytes_[i].
+  std::vector<uint8_t> escaped_bytes_;
   /// Splits values into symbols. Its token ids are the codes; for 8 bit tables the
-  /// ids from symbols_.size() on are the single bytes that have no symbol.
-  std::unique_ptr<Tokenizer> tokenizer_;
+  /// ids from symbols_.size() on are the escaped bytes. Built by tokenizer().
+  mutable std::unique_ptr<GreedyTokenizer> tokenizer_;
+  /// Makes concurrent first calls of tokenizer() build it once.
+  mutable std::once_flag tokenizer_once_;
 };
 
 }  // namespace parquet::symbol_table

@@ -17,12 +17,14 @@
 
 
 #include "parquet/static_symbol_table.h"
+#include "parquet/static_symbol_table_tokenizer.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <array>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include "arrow/util/endian.h"
@@ -132,6 +134,84 @@ std::vector<std::string> TrainWideFsst(const SymbolTableOptions& options,
 /// The bytes of values that the OnPair trainer reads.
 constexpr int64_t kOnPairTrainingBytes = int64_t{16} << 20;
 
+/// How many bytes of rows EncodeRows tokenizes at a time, unless a single row is
+/// longer. The token ids of a chunk take twice as many bytes, and both fit the
+/// second level cache.
+constexpr size_t kEncodeChunkBytes = size_t{64} << 10;
+
+/// The tokens of a chunk of rows, as GreedyTokenizer::TokenizeIntoEntries() writes
+/// them: the entries of row i start at entries[offsets[i] - offsets[0]].
+struct ChunkOfEntries {
+  const uint32_t* entries;
+  const uint32_t* offsets;
+  const uint32_t* token_counts;
+  size_t row_count;
+};
+
+/// Writes the code bytes of the rows of a chunk to `out`, which has room for 2
+/// bytes per token, and the end offset of every row to `end_offsets`; the offsets
+/// count from `code_bytes_before`, the code bytes of the rows before the chunk.
+/// `token_of(entry)` gives the token id of an entry. Token ids from `symbol_count`
+/// on stand for the bytes `escaped_bytes`, which only a table with 8 bit codes has.
+/// Returns the number of bytes written.
+template <typename TokenOfEntry>
+size_t WriteCodesOfChunk(SymbolTableType::type type, const ChunkOfEntries& chunk,
+                         TokenOfEntry token_of, size_t symbol_count,
+                         const uint8_t* escaped_bytes, size_t code_bytes_before,
+                         uint8_t* out, int32_t* end_offsets) {
+  const uint8_t* const out_start = out;
+  for (size_t i = 0; i < chunk.row_count; ++i) {
+    const uint32_t* const row_entries =
+        chunk.entries + (chunk.offsets[i] - chunk.offsets[0]);
+    const size_t code_count = chunk.token_counts[i];
+    switch (type) {
+      case SymbolTableType::FSST:
+        for (size_t k = 0; k < code_count; ++k) {
+          const uint16_t token = token_of(row_entries[k]);
+          if (token < symbol_count) {
+            *out++ = static_cast<uint8_t>(token);
+          } else {
+            *out++ = kEscapeCode;
+            *out++ = escaped_bytes[token - symbol_count];
+          }
+        }
+        break;
+      case SymbolTableType::FSST_12: {
+        // Two codes in 3 bytes, and a last single code in 2 bytes.
+        size_t k = 0;
+        for (; k + 2 <= code_count; k += 2) {
+          const uint32_t code_pair =
+              token_of(row_entries[k]) |
+              (static_cast<uint32_t>(token_of(row_entries[k + 1])) << 12);
+          out[0] = static_cast<uint8_t>(code_pair);
+          out[1] = static_cast<uint8_t>(code_pair >> 8);
+          out[2] = static_cast<uint8_t>(code_pair >> 16);
+          out += 3;
+        }
+        if (k < code_count) {
+          const uint16_t token = token_of(row_entries[k]);
+          out[0] = static_cast<uint8_t>(token);
+          out[1] = static_cast<uint8_t>(token >> 8);
+          out += 2;
+        }
+        break;
+      }
+      case SymbolTableType::FSST_16:
+        for (size_t k = 0; k < code_count; ++k) {
+          const uint16_t token = token_of(row_entries[k]);
+          out[0] = static_cast<uint8_t>(token);
+          out[1] = static_cast<uint8_t>(token >> 8);
+          out += 2;
+        }
+        break;
+      default:
+        throw ParquetException("Unknown symbol table type");
+    }
+    end_offsets[i] = static_cast<int32_t>(code_bytes_before + (out - out_start));
+  }
+  return static_cast<size_t>(out - out_start);
+}
+
 /// The symbols of a table trained by OnPair. Always holds the 256 symbols of one byte.
 std::vector<std::string> TrainOnPair(const SymbolTableOptions& options,
                                      uint8_t code_width_bits, const uint8_t* bytes,
@@ -178,26 +258,13 @@ SymbolTableType::type SymbolTableTypeOf(TrainerType trainer) {
   throw ParquetException("Unknown symbol table trainer");
 }
 
-struct StaticSymbolTable::Tokenizer {
-  explicit Tokenizer(const onpair::CompactDictionary& dictionary)
-      : greedy_tokenizer(dictionary) {}
-
-  onpair::DictionaryTokenizer greedy_tokenizer;
-  /// Only for 8 bit tables: the byte that the token id symbols_.size() + i stands for.
-  std::vector<uint8_t> escaped_bytes;
-};
-
 StaticSymbolTable::~StaticSymbolTable() = default;
 
 StaticSymbolTable::StaticSymbolTable(SymbolTableType::type type,
                                      std::vector<std::string> symbols)
     : type_(type), symbols_(std::move(symbols)) {
-  onpair::CompactDictionary dictionary;
-  dictionary.offsets.push_back(0);
   std::array<bool, 256> is_byte_a_symbol{};
   for (const std::string& symbol : symbols_) {
-    dictionary.bytes.insert(dictionary.bytes.end(), symbol.begin(), symbol.end());
-    dictionary.offsets.push_back(static_cast<uint32_t>(dictionary.bytes.size()));
     if (symbol.size() == 1) {
       is_byte_a_symbol[static_cast<uint8_t>(symbol[0])] = true;
     }
@@ -205,23 +272,30 @@ StaticSymbolTable::StaticSymbolTable(SymbolTableType::type type,
   // The tokenizer needs a token for every byte, or it cannot split all inputs. The
   // bytes without a symbol get token ids after the symbols; EncodeRows writes them
   // as an escape code and the byte.
-  std::vector<uint8_t> escaped_bytes;
   for (int byte = 0; byte < 256; ++byte) {
     if (!is_byte_a_symbol[byte]) {
       if (type_ != SymbolTableType::FSST) {
         throw ParquetException(
             "A symbol table with 12 or 16 bit codes needs a symbol for every byte value");
       }
-      escaped_bytes.push_back(static_cast<uint8_t>(byte));
-      dictionary.bytes.push_back(static_cast<uint8_t>(byte));
-      dictionary.offsets.push_back(static_cast<uint32_t>(dictionary.bytes.size()));
+      escaped_bytes_.push_back(static_cast<uint8_t>(byte));
     }
   }
-  // The tokenizer reads up to 16 bytes at the start of a token.
-  dictionary.bytes.resize(dictionary.bytes.size() + onpair::kMaxTokenSize, 0);
-  dictionary.RecomputeMaxTokenLen();
-  tokenizer_ = std::make_unique<Tokenizer>(dictionary);
-  tokenizer_->escaped_bytes = std::move(escaped_bytes);
+}
+
+const GreedyTokenizer& StaticSymbolTable::tokenizer() const {
+  std::call_once(tokenizer_once_, [this] {
+    std::vector<std::string_view> tokens;
+    tokens.reserve(symbols_.size() + escaped_bytes_.size());
+    for (const std::string& symbol : symbols_) {
+      tokens.emplace_back(symbol);
+    }
+    for (const uint8_t& byte : escaped_bytes_) {
+      tokens.emplace_back(reinterpret_cast<const char*>(&byte), 1);
+    }
+    tokenizer_ = std::make_unique<GreedyTokenizer>(tokens);
+  });
+  return *tokenizer_;
 }
 
 std::shared_ptr<StaticSymbolTable> StaticSymbolTable::FromSymbols(
@@ -310,96 +384,74 @@ bool StaticSymbolTable::EncodeRows(const uint8_t* bytes, const uint32_t* offsets
   if (num_rows == 0) {
     return true;
   }
-  // tokens holds the token ids of all rows; row i has the ids
-  // tokens[token_offsets[i]..token_offsets[i + 1]).
-  std::vector<uint16_t> tokens;
-  std::vector<uint32_t> token_offsets;
-  tokenizer_->greedy_tokenizer.Tokenize(bytes, offsets[num_rows], offsets, num_rows,
-                                        &tokens, &token_offsets);
-
+  const GreedyTokenizer& greedy_tokenizer = tokenizer();
   // An end offset is stored as an int32, so the code bytes of a page must fit one.
   max_code_bytes =
       std::min<size_t>(max_code_bytes, std::numeric_limits<int32_t>::max());
   end_offsets->resize(num_rows);
+  const size_t bytes_size = offsets[num_rows];
   const size_t symbol_count = symbols_.size();
-  switch (type_) {
-    case SymbolTableType::FSST: {
-      size_t escaped_token_count = 0;
-      for (uint16_t token : tokens) {
-        escaped_token_count += token >= symbol_count;
-      }
-      if (tokens.size() + escaped_token_count > max_code_bytes) {
-        return false;
-      }
-      code_bytes->resize(tokens.size() + escaped_token_count);
-      uint8_t* out = code_bytes->data();
-      for (size_t row = 0; row < num_rows; ++row) {
-        for (uint32_t i = token_offsets[row]; i < token_offsets[row + 1]; ++i) {
-          const uint16_t token = tokens[i];
-          if (token < symbol_count) {
-            *out++ = static_cast<uint8_t>(token);
-          } else {
-            *out++ = kEscapeCode;
-            *out++ = tokenizer_->escaped_bytes[token - symbol_count];
-          }
-        }
-        (*end_offsets)[row] = static_cast<int32_t>(out - code_bytes->data());
-      }
-      return true;
+  // Rough sizes, to grow the vector less often: a symbol covers a few bytes.
+  code_bytes->reserve(std::min(max_code_bytes, (bytes_size - offsets[0]) / 2 + 64));
+
+  // The rows are tokenized in chunks, so that the entries of a chunk are still in
+  // the processor cache when they are written as code bytes.
+  // `entries` holds the tokens of row i of the chunk from index
+  // offsets[i] - offsets[chunk_start] on; it has token_counts[i] of them.
+  std::vector<uint32_t> entries;
+  std::vector<uint32_t> token_counts;
+  size_t code_bytes_size = 0;
+  for (size_t chunk_start = 0; chunk_start < num_rows;) {
+    size_t chunk_end = chunk_start + 1;
+    while (chunk_end < num_rows &&
+           offsets[chunk_end + 1] - offsets[chunk_start] <= kEncodeChunkBytes) {
+      ++chunk_end;
     }
-    case SymbolTableType::FSST_12: {
-      // A row with n codes takes 3 bytes for every pair and 2 bytes for a last
-      // single code.
-      size_t total_code_bytes = 0;
-      for (size_t row = 0; row < num_rows; ++row) {
-        const size_t code_count = token_offsets[row + 1] - token_offsets[row];
-        total_code_bytes += code_count / 2 * 3 + code_count % 2 * 2;
-      }
-      if (total_code_bytes > max_code_bytes) {
-        return false;
-      }
-      code_bytes->resize(total_code_bytes);
-      uint8_t* out = code_bytes->data();
-      for (size_t row = 0; row < num_rows; ++row) {
-        uint32_t i = token_offsets[row];
-        const uint32_t row_end = token_offsets[row + 1];
-        for (; i + 2 <= row_end; i += 2) {
-          const uint32_t code_pair = tokens[i] | (static_cast<uint32_t>(tokens[i + 1]) << 12);
-          out[0] = static_cast<uint8_t>(code_pair);
-          out[1] = static_cast<uint8_t>(code_pair >> 8);
-          out[2] = static_cast<uint8_t>(code_pair >> 16);
-          out += 3;
-        }
-        if (i < row_end) {
-          out[0] = static_cast<uint8_t>(tokens[i]);
-          out[1] = static_cast<uint8_t>(tokens[i] >> 8);
-          out += 2;
-        }
-        (*end_offsets)[row] = static_cast<int32_t>(out - code_bytes->data());
-      }
-      return true;
+    const size_t chunk_rows = chunk_end - chunk_start;
+    const uint32_t* const chunk_offsets = offsets + chunk_start;
+    const size_t chunk_bytes = offsets[chunk_end] - offsets[chunk_start];
+    if (entries.size() < chunk_bytes) {
+      entries.resize(chunk_bytes);
     }
-    case SymbolTableType::FSST_16: {
-      if (tokens.size() * 2 > max_code_bytes) {
-        return false;
-      }
-      code_bytes->resize(tokens.size() * 2);
-#if ARROW_LITTLE_ENDIAN
-      std::memcpy(code_bytes->data(), tokens.data(), tokens.size() * 2);
-#else
-      for (size_t i = 0; i < tokens.size(); ++i) {
-        (*code_bytes)[2 * i] = static_cast<uint8_t>(tokens[i]);
-        (*code_bytes)[2 * i + 1] = static_cast<uint8_t>(tokens[i] >> 8);
-      }
-#endif
-      for (size_t row = 0; row < num_rows; ++row) {
-        (*end_offsets)[row] = static_cast<int32_t>(token_offsets[row + 1] * 2);
-      }
-      return true;
+    if (token_counts.size() < chunk_rows) {
+      token_counts.resize(chunk_rows);
     }
-    default:
-      throw ParquetException("Unknown symbol table type");
+    const uint16_t* const token_of_entry = greedy_tokenizer.TokenizeIntoEntries(
+        bytes, bytes_size, chunk_offsets, chunk_rows, entries.data(),
+        token_counts.data());
+
+    // Room for the most code bytes the chunk can have, so that the rows are
+    // written through a pointer without a pass that counts first: 2 bytes per
+    // token in every code width.
+    size_t chunk_token_count = 0;
+    for (size_t i = 0; i < chunk_rows; ++i) {
+      chunk_token_count += token_counts[i];
+    }
+    code_bytes->resize(code_bytes_size + chunk_token_count * 2);
+    uint8_t* const chunk_out = code_bytes->data() + code_bytes_size;
+    int32_t* const chunk_end_offsets = end_offsets->data() + chunk_start;
+    const ChunkOfEntries chunk{entries.data(), chunk_offsets, token_counts.data(),
+                               chunk_rows};
+    size_t chunk_code_bytes;
+    if (token_of_entry != nullptr) {
+      chunk_code_bytes = WriteCodesOfChunk(
+          type_, chunk, [token_of_entry](uint32_t entry) { return token_of_entry[entry]; },
+          symbol_count, escaped_bytes_.data(), code_bytes_size, chunk_out,
+          chunk_end_offsets);
+    } else {
+      chunk_code_bytes = WriteCodesOfChunk(
+          type_, chunk, [](uint32_t entry) { return static_cast<uint16_t>(entry); },
+          symbol_count, escaped_bytes_.data(), code_bytes_size, chunk_out,
+          chunk_end_offsets);
+    }
+    code_bytes_size += chunk_code_bytes;
+    if (code_bytes_size > max_code_bytes) {
+      return false;
+    }
+    code_bytes->resize(code_bytes_size);
+    chunk_start = chunk_end;
   }
+  return true;
 }
 
 }  // namespace parquet::symbol_table
