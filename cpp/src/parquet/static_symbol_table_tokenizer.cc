@@ -15,85 +15,132 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "parquet/static_symbol_table_tokenizer.h"
+// This file is compiled once per instruction set: Highway's foreach_target.h
+// includes it again for every instruction set that the build can produce code for.
+// The file has three parts:
+//  1. PARQUET_TOKENIZER_SHARED_PART: what does not depend on the instruction set.
+//  2. The vector walk, once per instruction set, each in a namespace of its own.
+//  3. HWY_ONCE: the functions of GreedyTokenizer, which pick the vector walk for
+//     the processor at run time.
+#undef HWY_TARGET_INCLUDE
+#define HWY_TARGET_INCLUDE "parquet/static_symbol_table_tokenizer.cc"
+#include "hwy/foreach_target.h"  // IWYU pragma: keep
 
-#include <algorithm>
-#include <cstring>
-#include <numeric>
+#include "hwy/highway.h"
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#  define PARQUET_TOKENIZER_HAS_AVX2 1
-#  include <immintrin.h>
-#endif
+#ifndef PARQUET_TOKENIZER_SHARED_PART
+#  define PARQUET_TOKENIZER_SHARED_PART
 
-#include "arrow/util/macros.h"
-#include "parquet/exception.h"
+#  include "parquet/static_symbol_table_tokenizer.h"
+
+#  include <algorithm>
+#  include <cstring>
+#  include <numeric>
+
+#  include "arrow/util/macros.h"
+#  include "parquet/exception.h"
+
+// Marks a condition that the processor cannot predict, so that the compiler
+// selects between two values without a branch (a conditional move). Without it,
+// compilers turn the selects of a trie step into a branch on the input data,
+// which is mispredicted about once per token.
+#  if defined(__clang__)
+#    define PARQUET_TOKENIZER_UNPREDICTABLE(condition) __builtin_unpredictable(condition)
+#  elif defined(__GNUC__)
+#    define PARQUET_TOKENIZER_UNPREDICTABLE(condition) \
+      __builtin_expect_with_probability(condition, 1, 0.5)
+#  else
+#    define PARQUET_TOKENIZER_UNPREDICTABLE(condition) (condition)
+#  endif
 
 namespace parquet::symbol_table {
 
 namespace {
 
-// Layout of a slot of the trie, a uint64_t:
-//   bits  0-31  base: the child for byte c is the slot at index base + c. 0 for a
-//               node without children.
-//   bits 32-47  the id of the longest token on the way from the root to this node
-//   bits 48-51  how many bytes this node is deeper than the end of that token
-//   bits 55-63  the byte that leads from the parent to this node, or 256 for a slot
-//               that is not a node
-//
-// The slot at base + c is the child of a node for byte c exactly when it holds the
-// byte c. This needs no parent index in the slot, because no two nodes with
-// children have the same base: the slot at index i with byte c can only belong to
-// the node with base i - c.
-constexpr int kTokenShift = 32;
-constexpr int kBytesPastTokenShift = 48;
-constexpr uint64_t kBytesPastTokenMask = 15;
-constexpr int kByteShift = 55;
-constexpr uint64_t kUnusedSlot = uint64_t{256} << kByteShift;
+/// A "word" is one entry of the trie table, and also the state of a walk that is
+/// in a node. It holds:
+///   - the base of the node,
+///   - how many bytes the node is deeper than the end of its longest token ("bytes
+///     past the token"),
+///   - the byte that leads from the parent to the node; 256 in an entry that is
+///     not a node, which no input byte equals.
+///
+/// NarrowWord is the word of the fast walks: bits 0-18 base, 19-22 bytes past the
+/// token, 23-31 byte. Tries of up to about half a million nodes fit.
+struct NarrowWord {
+  using Bits = uint32_t;
+  static constexpr int kBaseBits = 19;
+  static constexpr uint32_t kBaseMask = (uint32_t{1} << kBaseBits) - 1;
+  static constexpr int kPastShift = 19;
+  static constexpr int kByteShift = 23;
+  /// The table must be shorter than this, so that every base fits.
+  static constexpr size_t kMaxTableSize = size_t{1} << kBaseBits;
 
-// Layout of an entry of transitions_, the trie for the AVX2 form, a uint32_t:
-//   bits  0-18  base, as in a slot
-//   bits 19-22  how many bytes this node is deeper than the end of its longest token
-//   bits 23-31  the byte that leads from the parent to this node, or 256
-// The token id does not fit, so the AVX2 form writes the slot index of the node
-// where a token ends, and looks up token_of_slot_ afterwards.
-constexpr int kTransitionBaseBits = 19;
-constexpr uint32_t kTransitionBaseMask = (uint32_t{1} << kTransitionBaseBits) - 1;
-constexpr int kTransitionBytesPastTokenShift = 19;
-constexpr int kTransitionByteShift = 23;
-
-/// The values of GreedyTokenizer::form_choice_.
-enum FormChoice : int {
-  kPlainForm = 1,
-  kAvx2Form = 2,
-  /// Set by a test: the AVX2 form also for calls with few rows.
-  kAvx2FormForEveryCall = 3,
+  static Bits Make(size_t base, uint32_t bytes_past_token, uint32_t byte) {
+    return static_cast<uint32_t>(base) | (bytes_past_token << kPastShift) |
+           (byte << kByteShift);
+  }
+  static uint32_t Base(Bits word) { return word & kBaseMask; }
+  static uint32_t BytesPastToken(Bits word) { return (word >> kPastShift) & 15; }
+  static uint32_t Byte(Bits word) { return word >> kByteShift; }
 };
 
-/// The AVX2 form steps this many groups of eight rows in turn. One group alone is
-/// slow, because each step waits for the gather of the step before; the gathers
-/// of different groups overlap. Measured on Raptor Lake: 1 group 550 MB/s,
-/// 2 groups 850, 3 groups 1090, 4 groups 1220, 6 groups 1230.
-constexpr int kAvx2Groups = 4;
-constexpr int kAvx2Lanes = kAvx2Groups * 8;
+/// The word for a trie that is too large for NarrowWord: bits 0-31 base, 32-35
+/// bytes past the token, 36-44 byte.
+struct WideWord {
+  using Bits = uint64_t;
 
-/// Below this many rows the AVX2 form does not pay: its lanes would mostly be
-/// finished one by one.
-constexpr size_t kMinRowsForAvx2 = 4 * kAvx2Lanes;
+  static Bits Make(size_t base, uint32_t bytes_past_token, uint32_t byte) {
+    return static_cast<uint64_t>(base) | (static_cast<uint64_t>(bytes_past_token) << 32) |
+           (static_cast<uint64_t>(byte) << 36);
+  }
+  static uint32_t Base(Bits word) { return static_cast<uint32_t>(word); }
+  static uint32_t BytesPastToken(Bits word) {
+    return static_cast<uint32_t>(word >> 32) & 15;
+  }
+  static uint32_t Byte(Bits word) { return static_cast<uint32_t>(word >> 36); }
+};
 
-/// How many bytes after a row a walk may read: kMaxTokenLength for a token that
-/// starts at the last byte, and the AVX2 form reads 4 bytes where it needs one.
+/// The byte of an entry that is not a node.
+constexpr uint32_t kNotANode = 256;
+
+/// The nodes of the 256 single byte tokens, the children of the root, have fixed
+/// bases: kFirstLevelBase + (byte << kFirstLevelShift). A walk that starts a token
+/// computes the node of its first byte instead of looking it up.
+constexpr size_t kFirstLevelBase = 256;
+constexpr int kFirstLevelShift = 8;
+
+/// The state of a walk in the node of the token that is the single byte `byte`.
+/// The byte that leads to the node is left out: a walk reads that only from the
+/// entries of the table, not from its own state.
+template <typename Word>
+inline typename Word::Bits FirstLevelWord(uint32_t byte) {
+  return Word::Make(kFirstLevelBase + (static_cast<size_t>(byte) << kFirstLevelShift), 0,
+                    0);
+}
+
+/// How many bytes after a row the fast walks may read: kMaxTokenLength for a token
+/// that starts at the last byte, and the vector walks read 4 bytes where they
+/// need one.
 constexpr size_t kReadableTailBytes = GreedyTokenizer::kMaxTokenLength + 4;
 
-/// The base of a node without children. The slots 0 to 255 are never nodes, so
-/// the lookup of a child of such a node fails for every byte.
-constexpr uint32_t kNoChildrenBase = 0;
-constexpr size_t kFirstNodeSlot = 256;
+/// How many rows the scalar walk steps in turn. More lanes overlap more table
+/// lookups, until the state of the lanes no longer fits the registers of the
+/// processor: x86-64 has 16 of them, ARM has 31.
+#  if defined(__aarch64__)
+constexpr int kScalarLanes = 8;
+#  else
+constexpr int kScalarLanes = 5;
+#  endif
 
-/// How many rows are tokenized at the same time. Measured on x86-64 (Raptor Lake):
-/// more than 5 gives nothing, because the state of the lanes no longer fits the
-/// registers.
-constexpr int kLaneCount = 5;
+/// The vector walk steps this many groups of rows in turn. A step of a group waits
+/// for its gather; the steps of the other groups fill that time. Measured with
+/// AVX2 on Raptor Lake: 2 groups are 20% slower than 4, and 3, 6 or 8 groups 1 to
+/// 4% slower. With SVE on Neoverse V1 and V2, 8 groups are 10% slower than 4.
+constexpr int kVectorGroups = 4;
+
+constexpr uint32_t kNoBase = ~uint32_t{0};
+constexpr size_t kNoRow = ~size_t{0};
 
 /// A trie node while the trie is built.
 struct BuildNode {
@@ -110,27 +157,715 @@ struct BuildNode {
   /// The longest token on the way from the root to this node; length 0 for none.
   uint8_t longest_token_length = 0;
   uint16_t longest_token = 0;
-  /// The index of the slot of this node, and the base of its children.
-  uint32_t slot = 0;
-  uint32_t base = kNoChildrenBase;
+  /// The base of the node in the table.
+  uint32_t base = kNoBase;
+};
+
+/// Which bases and table entries are taken while the trie is laid out as a table.
+/// Every node gets a base that no other node has. A node with children also needs
+/// the entries base + byte of its children to be free.
+class TableLayout {
+ public:
+  explicit TableLayout(std::vector<BuildNode>* nodes) : nodes_(*nodes) {}
+
+  /// Whether no node has `base` and the entries of all children of `node` are free.
+  bool IsBaseFreeFor(const BuildNode& node, size_t base) const {
+    if (base < is_base_used_.size() && is_base_used_[base]) {
+      return false;
+    }
+    for (uint32_t child = node.first_child; child != 0;
+         child = nodes_[child].next_sibling) {
+      const size_t entry = base + nodes_[child].byte;
+      if (entry < is_entry_used_.size() && is_entry_used_[entry]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Gives `node` the base `base`, which must be free for it.
+  void TakeBase(BuildNode* node, size_t base) {
+    if (is_base_used_.size() < base + 256) {
+      is_base_used_.resize(base + 256, 0);
+      is_entry_used_.resize(base + 256, 0);
+    }
+    is_base_used_[base] = 1;
+    for (uint32_t child = node->first_child; child != 0;
+         child = nodes_[child].next_sibling) {
+      is_entry_used_[base + nodes_[child].byte] = 1;
+    }
+    node->base = static_cast<uint32_t>(base);
+    table_size_ = std::max(table_size_, base + 256);
+  }
+
+  /// The size of the table: base + byte is a valid index for every base.
+  size_t table_size() const { return table_size_; }
+
+ private:
+  std::vector<BuildNode>& nodes_;
+  /// By base: whether a node has it.
+  std::vector<uint8_t> is_base_used_;
+  /// By table index: whether the entry is the child of a node.
+  std::vector<uint8_t> is_entry_used_;
+  size_t table_size_ = 0;
+};
+
+/// Writes the table of the trie with words of type `Word`.
+template <typename Word>
+std::vector<typename Word::Bits> MakeTable(const std::vector<BuildNode>& nodes,
+                                           size_t table_size) {
+  std::vector<typename Word::Bits> table(table_size, Word::Make(0, 0, kNotANode));
+  for (size_t n = 1; n < nodes.size(); ++n) {
+    const BuildNode& node = nodes[n];
+    table[nodes[node.parent].base + node.byte] =
+        Word::Make(node.base, node.depth - node.longest_token_length, node.byte);
+  }
+  return table;
+}
+
+/// What a walk needs of a tokenizer whose table has words of type `Word`.
+template <typename Word>
+struct Trie {
+  /// The child of the node with base b for the byte x is table[b + x], if that
+  /// entry holds the byte x.
+  const typename Word::Bits* table;
+  /// By base: the id of the longest token on the way to the node.
+  const uint16_t* token_of_base;
+  /// By token id: the length of the token in bytes.
+  const uint8_t* token_lengths;
+  /// The state of a walk at the root.
+  typename Word::Bits root;
+
+  uint32_t TokenLengthOfBase(uint32_t base) const {
+    return token_lengths[token_of_base[base]];
+  }
+};
+
+/// One row that is being split.
+template <typename Word>
+struct Lane {
+  /// Offset in the bytes of the next input byte.
+  uint32_t position;
+  /// Offset in the bytes where the row ends.
+  uint32_t end;
+  /// The node the walk is in.
+  typename Word::Bits word;
+  /// Where the next entry of the row is written, and where its first one is.
+  uint32_t* next_entry;
+  uint32_t* first_entry;
+  size_t row;
+};
+
+/// Hands out the rows of a call in order, to the lanes of a walk.
+struct RowQueue {
+  /// One more entry than rows: row r is the bytes [offsets[r], offsets[r + 1]).
+  const uint32_t* offsets;
+  size_t num_rows;
+  /// The entries of row r start at entries[offsets[r] - offsets[0]].
+  uint32_t* entries;
+  uint32_t* token_counts;
+  size_t next_row = 0;
+
+  /// The next row that has bytes, or kNoRow after the last row. Rows without bytes
+  /// get their token count of zero here and are never given to a lane: a lane
+  /// writes to the first entry of its row before it knows where the row ends.
+  size_t NextRowWithBytes() {
+    while (next_row < num_rows) {
+      const size_t row = next_row++;
+      if (offsets[row] < offsets[row + 1]) {
+        return row;
+      }
+      token_counts[row] = 0;
+    }
+    return kNoRow;
+  }
+
+  uint32_t* FirstEntryOf(size_t row) const {
+    return entries + (offsets[row] - offsets[0]);
+  }
+
+  /// Puts `lane` at the start of the next row that has bytes. Returns false after
+  /// the last row.
+  template <typename Word>
+  bool LoadNextRow(const Trie<Word>& trie, Lane<Word>* lane) {
+    const size_t row = NextRowWithBytes();
+    if (row == kNoRow) {
+      return false;
+    }
+    *lane = Lane<Word>{offsets[row],      offsets[row + 1],  trie.root,
+                       FirstEntryOf(row), FirstEntryOf(row), row};
+    return true;
+  }
+};
+
+/// Splits the bytes [start, end) with a walk that checks the end of the row in
+/// every step and reads no byte after it. Writes one entry per token, the base of
+/// the node where the token ended, and returns the number of tokens.
+template <typename Word>
+uint32_t SplitChecked(const Trie<Word>& trie, const uint8_t* bytes, uint32_t start,
+                      uint32_t end, uint32_t* entries) {
+  uint32_t position = start;
+  uint32_t count = 0;
+  typename Word::Bits word = trie.root;
+  for (;;) {
+    if (position < end) {
+      const uint32_t byte = bytes[position];
+      const typename Word::Bits child = trie.table[Word::Base(word) + byte];
+      if (Word::Byte(child) == byte) {
+        word = child;
+        ++position;
+        continue;
+      }
+    }
+    // No child, or the row ends: the longest token on the way ends here. The root
+    // has a child for every byte, so the walk is only at the root here when the
+    // row has ended.
+    if (word != trie.root) {
+      entries[count++] = Word::Base(word);
+      position -= Word::BytesPastToken(word);
+      word = trie.root;
+    }
+    if (position >= end) {
+      return count;
+    }
+  }
+}
+
+/// Called when a token of the row of `lane` ended at or after the end of the row;
+/// `lane.position` is where that token ended. Stores the token count of the row.
+template <typename Word>
+void FinishRow(const Trie<Word>& trie, const uint8_t* bytes, Lane<Word> lane,
+               uint32_t* token_counts) {
+  if (lane.position > lane.end) {
+    // The last token took bytes of the next row, because the walk does not look
+    // at the end of the row. Split its part of the row again.
+    --lane.next_entry;
+    const uint32_t token_start = lane.position - trie.TokenLengthOfBase(*lane.next_entry);
+    lane.next_entry += SplitChecked(trie, bytes, token_start, lane.end, lane.next_entry);
+  }
+  token_counts[lane.row] = static_cast<uint32_t>(lane.next_entry - lane.first_entry);
+}
+
+/// Splits the rest of a row whose walk was stopped at any step.
+template <typename Word>
+void FinishStartedRow(const Trie<Word>& trie, const uint8_t* bytes,
+                      const Lane<Word>& lane, uint32_t* token_counts) {
+  // The walk may be past the end of the row, so its current token starts again:
+  // the walk has taken the length of the node's longest token plus the bytes past
+  // it since then.
+  uint32_t depth = 0;
+  if (lane.word != trie.root) {
+    depth =
+        trie.TokenLengthOfBase(Word::Base(lane.word)) + Word::BytesPastToken(lane.word);
+  }
+  const uint32_t count =
+      SplitChecked(trie, bytes, lane.position - depth, lane.end, lane.next_entry);
+  token_counts[lane.row] =
+      static_cast<uint32_t>(lane.next_entry - lane.first_entry) + count;
+}
+
+/// One step of a lane: reads the next byte and goes on to the child node, or ends
+/// the token and starts the next one with its first byte. Returns the offset where
+/// the token ended, or 0 when no token ended (no token ends at offset 0).
+///
+/// The step does not check the end of the row, so a token can take bytes that
+/// follow the row. The caller sees that from the returned offset and repairs it.
+template <typename Word>
+ARROW_FORCE_INLINE uint32_t StepLane(const uint8_t* bytes,
+                                     const typename Word::Bits* table, uint32_t& position,
+                                     typename Word::Bits& word, uint32_t*& next_entry) {
+  const uint32_t byte = bytes[position];
+  const typename Word::Bits child = table[Word::Base(word) + byte];
+  // The entry of the token that ends here. It is written in every step and kept
+  // only if the token ends: a store is cheaper than a branch that is taken once
+  // every few bytes.
+  *next_entry = Word::Base(word);
+  // If the token ends, the next one starts right after it, which can be some bytes
+  // back. Its first byte is read here already and gives its first node. That
+  // saves a step per token.
+  const uint32_t token_end = position - Word::BytesPastToken(word);
+  const typename Word::Bits first_node_of_next_token =
+      FirstLevelWord<Word>(bytes[token_end]);
+  const bool is_child = Word::Byte(child) == byte;
+  word = PARQUET_TOKENIZER_UNPREDICTABLE(is_child) ? child : first_node_of_next_token;
+  next_entry += PARQUET_TOKENIZER_UNPREDICTABLE(is_child) ? 0 : 1;
+  position = (PARQUET_TOKENIZER_UNPREDICTABLE(is_child) ? position : token_end) + 1;
+  return PARQUET_TOKENIZER_UNPREDICTABLE(is_child) ? 0 : token_end;
+}
+
+/// Finishes the row of `lane`, whose last token ended at `token_end`, and puts the
+/// lane on its next row; sets lane->row to kNoRow if there is none. Not inlined: it
+/// runs once per row, and inside the loop of the walk it would take registers
+/// from the steps. The lane is passed and returned as a value, so that the loop
+/// never hands out the address of its lanes and the compiler keeps them in
+/// registers.
+template <typename Word, typename NextLane>
+ARROW_NOINLINE Lane<Word> NextRowOfLane(const Trie<Word>& trie, const uint8_t* bytes,
+                                        uint32_t token_end, Lane<Word> lane,
+                                        NextLane& next_lane, uint32_t* token_counts) {
+  lane.position = token_end;
+  FinishRow(trie, bytes, lane, token_counts);
+  if (!next_lane(&lane)) {
+    lane.row = kNoRow;
+  }
+  return lane;
+}
+
+/// The scalar walk: splits the rows of the lanes that `next_lane(Lane*)` fills,
+/// until it returns false. A lane can be at the start of its row or at any later
+/// step of it. Every row needs kReadableTailBytes readable bytes after it.
+template <typename Word, typename NextLane>
+ARROW_NOINLINE void RunLanes(const Trie<Word>& trie, const uint8_t* bytes,
+                             NextLane& next_lane, uint32_t* token_counts) {
+  Lane<Word> first_lanes[kScalarLanes];
+  bool has_every_lane_a_row = true;
+  for (Lane<Word>& lane : first_lanes) {
+    lane.row = kNoRow;
+    if (has_every_lane_a_row && !next_lane(&lane)) {
+      lane.row = kNoRow;
+      has_every_lane_a_row = false;
+    }
+  }
+  if (has_every_lane_a_row) {
+    const typename Word::Bits* const table = trie.table;
+    // Every lane is a local variable of its own, so that the compiler keeps the
+    // lane state in registers during the loop.
+    Lane<Word> lane0 = first_lanes[0], lane1 = first_lanes[1], lane2 = first_lanes[2],
+               lane3 = first_lanes[3], lane4 = first_lanes[4];
+#  if defined(__aarch64__)
+    Lane<Word> lane5 = first_lanes[5], lane6 = first_lanes[6], lane7 = first_lanes[7];
+#  endif
+// One step of a lane. Leaves the loop when the row of the lane is finished and no
+// row is left for it.
+#  define PARQUET_TOKENIZER_LANE_TURN(lane)                                          \
+    {                                                                                \
+      const uint32_t token_end =                                                     \
+          StepLane<Word>(bytes, table, lane.position, lane.word, lane.next_entry);   \
+      if (ARROW_PREDICT_FALSE(token_end >= lane.end)) {                              \
+        lane = NextRowOfLane(trie, bytes, token_end, lane, next_lane, token_counts); \
+        if (lane.row == kNoRow) {                                                    \
+          break;                                                                     \
+        }                                                                            \
+      }                                                                              \
+    }
+    for (;;) {
+      PARQUET_TOKENIZER_LANE_TURN(lane0)
+      PARQUET_TOKENIZER_LANE_TURN(lane1)
+      PARQUET_TOKENIZER_LANE_TURN(lane2)
+      PARQUET_TOKENIZER_LANE_TURN(lane3)
+      PARQUET_TOKENIZER_LANE_TURN(lane4)
+#  if defined(__aarch64__)
+      PARQUET_TOKENIZER_LANE_TURN(lane5)
+      PARQUET_TOKENIZER_LANE_TURN(lane6)
+      PARQUET_TOKENIZER_LANE_TURN(lane7)
+#  endif
+    }
+#  undef PARQUET_TOKENIZER_LANE_TURN
+    first_lanes[0] = lane0;
+    first_lanes[1] = lane1;
+    first_lanes[2] = lane2;
+    first_lanes[3] = lane3;
+    first_lanes[4] = lane4;
+#  if defined(__aarch64__)
+    first_lanes[5] = lane5;
+    first_lanes[6] = lane6;
+    first_lanes[7] = lane7;
+#  endif
+  }
+  // The rows that are still in lanes: too few rows to fill the lanes, or the rows
+  // that were not finished when the last row was handed out.
+  for (const Lane<Word>& lane : first_lanes) {
+    if (lane.row != kNoRow) {
+      FinishStartedRow(trie, bytes, lane, token_counts);
+    }
+  }
+}
+
+/// The scalar walk over the rows of `rows`.
+template <typename Word>
+void SplitRowsScalar(const Trie<Word>& trie, const uint8_t* bytes, RowQueue rows) {
+  auto next_lane = [&](Lane<Word>* lane) { return rows.LoadNextRow(trie, lane); };
+  RunLanes(trie, bytes, next_lane, rows.token_counts);
+}
+
+/// The state of the lanes of a vector walk as plain values. The walk keeps the
+/// state in vectors and only writes it here to give a lane its next row, and at
+/// its end.
+struct VectorLanes {
+  /// 64 lanes are four groups of AVX-512 vectors.
+  static constexpr int kMaxLanes = 64;
+  static constexpr int kMaxLanesPerGroup = kMaxLanes / kVectorGroups;
+
+  const Trie<NarrowWord>& trie;
+  RowQueue rows;
+  /// Offset in the bytes of the next input byte, per lane.
+  alignas(64) uint32_t position[kMaxLanes];
+  /// Offset in the bytes where the row ends.
+  alignas(64) uint32_t end[kMaxLanes];
+  /// The node the walk is in.
+  alignas(64) uint32_t word[kMaxLanes];
+  /// Index in rows.entries where the next entry of the row goes.
+  alignas(64) uint32_t next_entry[kMaxLanes];
+  /// The row of every lane, or kNoRow for a lane without a row.
+  size_t row_of_lane[kMaxLanes];
+
+  VectorLanes(const Trie<NarrowWord>& trie_of_walk, RowQueue rows_of_walk)
+      : trie(trie_of_walk), rows(rows_of_walk) {
+    std::fill(row_of_lane, row_of_lane + kMaxLanes, kNoRow);
+  }
+
+  /// Puts the lane on the next row that has bytes. Returns false after the last
+  /// row.
+  bool LoadRow(int lane) {
+    const size_t row = rows.NextRowWithBytes();
+    row_of_lane[lane] = row;
+    if (row == kNoRow) {
+      return false;
+    }
+    position[lane] = rows.offsets[row];
+    end[lane] = rows.offsets[row + 1];
+    word[lane] = trie.root;
+    next_entry[lane] = rows.offsets[row] - rows.offsets[0];
+    return true;
+  }
+
+  /// Puts the first `lane_count` lanes on rows. Returns false if there are fewer
+  /// rows than that; then the vectors are not used at all.
+  bool LoadFirstRows(int lane_count) {
+    for (int lane = 0; lane < lane_count; ++lane) {
+      if (!LoadRow(lane)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The state of a lane in the form of the scalar walk.
+  Lane<NarrowWord> LaneOf(int lane) const {
+    const size_t row = row_of_lane[lane];
+    return Lane<NarrowWord>{
+        position[lane],         end[lane], word[lane], rows.entries + next_entry[lane],
+        rows.FirstEntryOf(row), row};
+  }
+
+  /// Called when a token of the row of `lane` ended at `token_end`, at or after
+  /// the end of the row: stores the token count of the row and puts the lane on
+  /// its next row. Returns false after the last row.
+  bool FinishRowAndLoadNext(const uint8_t* bytes, int lane, uint32_t token_end) {
+    Lane<NarrowWord> finished = LaneOf(lane);
+    finished.position = token_end;
+    FinishRow(trie, bytes, finished, rows.token_counts);
+    return LoadRow(lane);
+  }
+
+  /// Lets the scalar walk take over the rows that are still in lanes, where they
+  /// are: too few rows to fill the lanes, or the rows that were not finished when
+  /// the last row was handed out.
+  void FinishWithScalarWalk(const uint8_t* bytes) {
+    int next_lane_index = 0;
+    auto next_lane = [&](Lane<NarrowWord>* lane) {
+      while (next_lane_index < kMaxLanes) {
+        const int lane_index = next_lane_index++;
+        if (row_of_lane[lane_index] != kNoRow) {
+          *lane = LaneOf(lane_index);
+          return true;
+        }
+      }
+      return false;
+    };
+    RunLanes(trie, bytes, next_lane, rows.token_counts);
+  }
 };
 
 }  // namespace
+}  // namespace parquet::symbol_table
 
-struct GreedyTokenizer::Lane {
-  /// The next byte to look at.
-  const uint8_t* position;
-  /// The end of the row.
-  const uint8_t* row_end;
-  /// The slot contents of the trie node that the bytes since the start of the
-  /// current token lead to.
-  uint64_t node;
-  /// Where the next token id of the row goes, and where its first one went.
-  uint32_t* next_token_id;
-  uint32_t* first_token_id;
-  /// The index of the row; kNoRow when the lane has no row.
-  size_t row;
-};
+#endif  // PARQUET_TOKENIZER_SHARED_PART
+
+// Part 2: the vector walk, once per instruction set.
+//
+// A step of a group of rows (one vector of lanes) reads the table with one gather.
+// The input bytes come from a second gather, which reads four bytes per row and
+// so serves four steps. Terms used below:
+// - window: the four input bytes that the last gather read for a row.
+// - stalled: a lane whose next byte is not in its window. That happens when a
+//   token ended some bytes before the current position, so the lane goes back. It
+//   does nothing until the next gather. Few lanes stall: most tokens end at the
+//   current position.
+//
+// The next token starts at the end of the one before. If that is the current
+// byte, the byte gives the first node of the next token (FirstLevelWord), and the
+// lane goes on with the byte after it: that saves a step for most tokens. If it
+// is some bytes back, the lane starts again there, at the root.
+//
+// A vector of SVE has no size at compile time, so it cannot be an array element.
+// The state of each group is therefore a set of variables of its own, and the
+// code of a step is a macro that takes the number of the group.
+HWY_BEFORE_NAMESPACE();
+namespace parquet::symbol_table {
+namespace HWY_NAMESPACE {
+
+#if (HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX2) || HWY_TARGET_IS_SVE
+// AVX2, AVX-512 and SVE have a gather instruction. The other instruction sets
+// do not, and for them the scalar walk is used.
+
+namespace hn = hwy::HWY_NAMESPACE;
+
+#  if HWY_TARGET_IS_SVE
+// SVE: masks are registers of their own, and one scatter writes the entries of the
+// lanes where a token ended. Measured on Neoverse V1 and V2: plain stores of all
+// lanes, as below for x86, are 35 to 45% slower.
+#    define PARQUET_TOKENIZER_HAS_TOKEN_ENDED(group)  \
+      const M is_active = hn::Not(is_stalled##group); \
+      const M has_token_ended = hn::AndNot(is_match, is_active);
+#    define PARQUET_TOKENIZER_WRITE_ENTRIES(group)                                   \
+      hn::MaskedScatterIndex(base, has_token_ended, d, entries,                      \
+                             hn::BitCast(di, next_entry##group));                    \
+      next_entry##group =                                                            \
+          hn::IfThenElse(has_token_ended, hn::Add(next_entry##group, hn::Set(d, 1)), \
+                         next_entry##group);
+#    define PARQUET_TOKENIZER_KEEP_STALLED_LANES(group)                           \
+      position##group = hn::IfThenElse(is_active, new_position, position##group); \
+      word##group = hn::IfThenElse(is_active, new_word, word##group);
+// Sets `lane` to each finished lane of the group in turn.
+#    define PARQUET_TOKENIZER_FOR_EACH_FINISHED_LANE                    \
+      uint32_t is_lane_finished[VectorLanes::kMaxLanesPerGroup];        \
+      hn::StoreU(hn::VecFromMask(d, is_finished), d, is_lane_finished); \
+      for (int lane = 0; lane < lanes_per_group; ++lane)                \
+        if (is_lane_finished[lane] != 0)
+#  else
+// x86: every lane writes its entry in every step with a plain store, and keeps it
+// only if the token ended. AVX2 has no scatter. AVX-512 has one, but on Ice Lake
+// it is not faster than the plain stores.
+#    define PARQUET_TOKENIZER_HAS_TOKEN_ENDED(group) \
+      const M has_token_ended = hn::Not(hn::Or(is_match, is_stalled##group));
+#    define PARQUET_TOKENIZER_WRITE_ENTRIES(group)                      \
+      HWY_ALIGN uint32_t bases[VectorLanes::kMaxLanesPerGroup];         \
+      HWY_ALIGN uint32_t entry_indexes[VectorLanes::kMaxLanesPerGroup]; \
+      hn::Store(base, d, bases);                                        \
+      hn::Store(next_entry##group, d, entry_indexes);                   \
+      for (int lane = 0; lane < lanes_per_group; ++lane) {              \
+        entries[entry_indexes[lane]] = bases[lane];                     \
+      }                                                                 \
+      PARQUET_TOKENIZER_COUNT_ENTRY(group)
+#    if HWY_TARGET <= HWY_AVX3
+#      define PARQUET_TOKENIZER_COUNT_ENTRY(group)                                     \
+        next_entry##group =                                                            \
+            hn::IfThenElse(has_token_ended, hn::Add(next_entry##group, hn::Set(d, 1)), \
+                           next_entry##group);
+#    else
+// A mask of AVX2 is a vector of 0 or -1, which is subtracted.
+#      define PARQUET_TOKENIZER_COUNT_ENTRY(group) \
+        next_entry##group =                        \
+            hn::Sub(next_entry##group, hn::VecFromMask(d, has_token_ended));
+#    endif
+#    define PARQUET_TOKENIZER_KEEP_STALLED_LANES(group)                     \
+      position##group =                                                     \
+          hn::IfThenElse(is_stalled##group, position##group, new_position); \
+      word##group = hn::IfThenElse(is_stalled##group, word##group, new_word);
+// Sets `lane` to each finished lane of the group in turn.
+#    define PARQUET_TOKENIZER_FOR_EACH_FINISHED_LANE                              \
+      uint8_t finished_lane_bits[8] = {};                                         \
+      hn::StoreMaskBits(d, is_finished, finished_lane_bits);                      \
+      uint64_t finished_lanes;                                                    \
+      std::memcpy(&finished_lanes, finished_lane_bits, 8);                        \
+      for (int lane;                                                              \
+           finished_lanes != 0 && (lane = __builtin_ctzll(finished_lanes), true); \
+           finished_lanes &= finished_lanes - 1)
+#  endif
+
+#  define PARQUET_TOKENIZER_FOR_EACH_GROUP(X) X(0) X(1) X(2) X(3)
+static_assert(kVectorGroups == 4, "PARQUET_TOKENIZER_FOR_EACH_GROUP lists the groups");
+
+// The state of a group, loaded from the plain state.
+#  define PARQUET_TOKENIZER_GROUP_STATE(group)                                      \
+    V position##group = hn::LoadU(d, lanes.position + group * lanes_per_group);     \
+    V end##group = hn::LoadU(d, lanes.end + group * lanes_per_group);               \
+    V word##group = hn::LoadU(d, lanes.word + group * lanes_per_group);             \
+    V next_entry##group = hn::LoadU(d, lanes.next_entry + group * lanes_per_group); \
+    /* The window of each lane, and the lanes that are stalled. */                  \
+    V window##group = hn::Zero(d);                                                  \
+    M is_stalled##group = hn::MaskFalse(d);
+
+// Writes what the walk changes of the state of a group to the plain state.
+#  define PARQUET_TOKENIZER_KEEP_GROUP_STATE(group)                               \
+    hn::StoreU(position##group, d, lanes.position + group * lanes_per_group);     \
+    hn::StoreU(next_entry##group, d, lanes.next_entry + group * lanes_per_group); \
+    hn::StoreU(word##group, d, lanes.word + group * lanes_per_group);
+
+#  define PARQUET_TOKENIZER_KEEP_STATE_OF_OTHER_GROUP(group) \
+    if (group_without_rows != group) {                       \
+      PARQUET_TOKENIZER_KEEP_GROUP_STATE(group)              \
+    }
+
+// One step of a group, with byte number `byte_in_window` of the window. Leaves the
+// walk when a lane of the group has no row any more.
+#  define PARQUET_TOKENIZER_STEP(group, byte_in_window)                                 \
+    {                                                                                   \
+      if (byte_in_window == 0) {                                                        \
+        window##group =                                                                 \
+            hn::GatherOffset(d, byte_words, hn::BitCast(di, position##group));          \
+        is_stalled##group = hn::MaskFalse(d);                                           \
+      }                                                                                 \
+      const V byte =                                                                    \
+          hn::And(hn::ShiftRight<8 * byte_in_window>(window##group), byte_mask);        \
+      const V base = hn::And(word##group, base_mask);                                   \
+      const V child = hn::GatherIndex(d, table, hn::BitCast(di, hn::Add(base, byte)));  \
+      /* The lanes where the node has a child for the byte. */                          \
+      const M is_match = hn::Eq(hn::ShiftRight<NarrowWord::kByteShift>(child), byte);   \
+      PARQUET_TOKENIZER_HAS_TOKEN_ENDED(group)                                          \
+      /* The entry of the token that ends here is the base of its node. */              \
+      PARQUET_TOKENIZER_WRITE_ENTRIES(group)                                            \
+      /* Where the token ends, if it ends: the walk may be some bytes past it. */       \
+      const V bytes_past_token =                                                        \
+          hn::And(hn::ShiftRight<NarrowWord::kPastShift>(word##group), past_mask);      \
+      const V token_end = hn::Sub(position##group, bytes_past_token);                   \
+      const M is_token_end_here = hn::Eq(bytes_past_token, hn::Zero(d));                \
+      const V first_node =                                                              \
+          hn::Add(hn::ShiftLeft<kFirstLevelShift>(byte), first_level_base);             \
+      const V word_of_next_token =                                                      \
+          hn::IfThenElse(is_token_end_here, first_node, root_word);                     \
+      const M goes_to_next_byte = hn::Or(is_match, is_token_end_here);                  \
+      const V new_position = hn::IfThenElse(                                            \
+          goes_to_next_byte, hn::Add(position##group, hn::Set(d, 1)), token_end);       \
+      const V new_word = hn::IfThenElse(is_match, child, word_of_next_token);           \
+      /* A stalled lane stays where it is. */                                           \
+      PARQUET_TOKENIZER_KEEP_STALLED_LANES(group)                                       \
+      /* A row is finished when a token ended at or after the end of the row. */        \
+      /* Offsets are below 2^31, so the cheaper signed comparison is right. */          \
+      const M is_before_end = hn::RebindMask(                                           \
+          d, hn::Gt(hn::BitCast(di, end##group), hn::BitCast(di, token_end)));          \
+      const M is_finished = hn::AndNot(is_before_end, has_token_ended);                 \
+      /* A lane that went back waits for the next gather. */                            \
+      is_stalled##group = hn::Or(is_stalled##group, hn::Not(goes_to_next_byte));        \
+      if (HWY_UNLIKELY(!hn::AllFalse(d, is_finished))) {                                \
+        /* Give the finished lanes their next rows, through the plain state. */         \
+        const int first_lane = group * lanes_per_group;                                 \
+        uint32_t token_ends[VectorLanes::kMaxLanesPerGroup];                            \
+        uint32_t windows[VectorLanes::kMaxLanesPerGroup];                               \
+        uint32_t is_lane_stalled[VectorLanes::kMaxLanesPerGroup];                       \
+        hn::StoreU(token_end, d, token_ends);                                           \
+        hn::StoreU(window##group, d, windows);                                          \
+        hn::StoreU(hn::VecFromMask(d, is_stalled##group), d, is_lane_stalled);          \
+        PARQUET_TOKENIZER_KEEP_GROUP_STATE(group)                                       \
+        bool is_out_of_rows = false;                                                    \
+        PARQUET_TOKENIZER_FOR_EACH_FINISHED_LANE {                                      \
+          if (lanes.FinishRowAndLoadNext(bytes, first_lane + lane, token_ends[lane])) { \
+            /* The window of the lane, so that the next steps of the group find the */  \
+            /* first bytes of the row in it. After the last step of a window, the */    \
+            /* next step gathers a new one. */                                          \
+            uint32_t first_bytes;                                                       \
+            std::memcpy(&first_bytes, bytes + lanes.position[first_lane + lane], 4);    \
+            windows[lane] = first_bytes << (8 * ((byte_in_window + 1) % 4));            \
+            is_lane_stalled[lane] = 0;                                                  \
+          } else {                                                                      \
+            is_out_of_rows = true;                                                      \
+          }                                                                             \
+        }                                                                               \
+        if (is_out_of_rows) {                                                           \
+          group_without_rows = group;                                                   \
+          goto out_of_rows;                                                             \
+        }                                                                               \
+        position##group = hn::LoadU(d, lanes.position + first_lane);                    \
+        word##group = hn::LoadU(d, lanes.word + first_lane);                            \
+        end##group = hn::LoadU(d, lanes.end + first_lane);                              \
+        next_entry##group = hn::LoadU(d, lanes.next_entry + first_lane);                \
+        window##group = hn::LoadU(d, windows);                                          \
+        is_stalled##group = hn::Ne(hn::LoadU(d, is_lane_stalled), hn::Zero(d));         \
+      }                                                                                 \
+    }
+#  define PARQUET_TOKENIZER_STEP_0(group) PARQUET_TOKENIZER_STEP(group, 0)
+#  define PARQUET_TOKENIZER_STEP_1(group) PARQUET_TOKENIZER_STEP(group, 1)
+#  define PARQUET_TOKENIZER_STEP_2(group) PARQUET_TOKENIZER_STEP(group, 2)
+#  define PARQUET_TOKENIZER_STEP_3(group) PARQUET_TOKENIZER_STEP(group, 3)
+
+static bool HasVectorWalk() { return true; }
+
+/// The vector walk: four vectors of rows in turn. Every row needs
+/// kReadableTailBytes readable bytes after it, and all offsets must be below 2^31.
+static void SplitRowsVector(const Trie<NarrowWord>& trie, const uint8_t* bytes,
+                            RowQueue rows) {
+#  if HWY_TARGET == HWY_AVX3_ZEN4
+  // AMD Zen 4 is slow with vectors of 512 bits here, so it gets the AVX-512
+  // instructions with vectors of 256 bits.
+  const hn::CappedTag<uint32_t, 8> d;
+#  else
+  const hn::ScalableTag<uint32_t> d;
+#  endif
+  const hn::RebindToSigned<decltype(d)> di;
+  using V = hn::Vec<decltype(d)>;
+  using M = hn::Mask<decltype(d)>;
+  const int lanes_per_group = static_cast<int>(hn::Lanes(d));
+  if (lanes_per_group > VectorLanes::kMaxLanesPerGroup) {
+    // SVE allows vectors of up to 2048 bits, which VectorLanes has no room for.
+    SplitRowsScalar(trie, bytes, rows);
+    return;
+  }
+  VectorLanes lanes(trie, rows);
+  // With fewer rows than lanes, the vectors are not used at all.
+  if (lanes.LoadFirstRows(kVectorGroups * lanes_per_group)) {
+    uint32_t* const entries = rows.entries;
+    const uint32_t* const table = trie.table;
+    // The gather of the window reads four bytes at any byte offset.
+    const uint32_t* const byte_words = reinterpret_cast<const uint32_t*>(bytes);
+    const V byte_mask = hn::Set(d, 0xFF);
+    const V base_mask = hn::Set(d, NarrowWord::kBaseMask);
+    const V past_mask = hn::Set(d, 15);
+    const V root_word = hn::Set(d, trie.root);
+    const V first_level_base = hn::Set(d, kFirstLevelBase);
+    // The group with a lane that got no next row, which ends the walk.
+    int group_without_rows = -1;
+    PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_GROUP_STATE)
+    for (;;) {
+      PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_STEP_0)
+      PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_STEP_1)
+      PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_STEP_2)
+      PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_STEP_3)
+    }
+  out_of_rows:
+    // Keep the state of the other groups for the scalar walk. The group that ran
+    // out of rows has stored its state already, before its lanes got new rows.
+    PARQUET_TOKENIZER_FOR_EACH_GROUP(PARQUET_TOKENIZER_KEEP_STATE_OF_OTHER_GROUP)
+  }
+  lanes.FinishWithScalarWalk(bytes);
+}
+
+#  undef PARQUET_TOKENIZER_HAS_TOKEN_ENDED
+#  undef PARQUET_TOKENIZER_WRITE_ENTRIES
+#  undef PARQUET_TOKENIZER_COUNT_ENTRY
+#  undef PARQUET_TOKENIZER_KEEP_STALLED_LANES
+#  undef PARQUET_TOKENIZER_FOR_EACH_FINISHED_LANE
+#  undef PARQUET_TOKENIZER_FOR_EACH_GROUP
+#  undef PARQUET_TOKENIZER_GROUP_STATE
+#  undef PARQUET_TOKENIZER_KEEP_GROUP_STATE
+#  undef PARQUET_TOKENIZER_KEEP_STATE_OF_OTHER_GROUP
+#  undef PARQUET_TOKENIZER_STEP
+#  undef PARQUET_TOKENIZER_STEP_0
+#  undef PARQUET_TOKENIZER_STEP_1
+#  undef PARQUET_TOKENIZER_STEP_2
+#  undef PARQUET_TOKENIZER_STEP_3
+
+#else  // an instruction set without a gather
+
+static bool HasVectorWalk() { return false; }
+
+static void SplitRowsVector(const Trie<NarrowWord>& trie, const uint8_t* bytes,
+                            RowQueue rows) {
+  SplitRowsScalar(trie, bytes, rows);
+}
+
+#endif
+
+}  // namespace HWY_NAMESPACE
+}  // namespace parquet::symbol_table
+HWY_AFTER_NAMESPACE();
+
+// Part 3: the functions of GreedyTokenizer.
+#if HWY_ONCE
+namespace parquet::symbol_table {
+
+HWY_EXPORT(HasVectorWalk);
+HWY_EXPORT(SplitRowsVector);
 
 GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens) {
   if (tokens.size() > 65536) {
@@ -190,592 +925,130 @@ GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens) {
     previous_token = token;
   }
 
-  // Give every node with children a base: the first one where the slots of all
-  // its children are free and that no other node has.
-  size_t slot_capacity = nodes.size() * 2 + 1024;
-  slots_.assign(slot_capacity, kUnusedSlot);
-  std::vector<uint8_t> is_slot_used(slot_capacity, 0);
-  std::vector<uint8_t> is_base_used(slot_capacity, 0);
-  size_t search_start = kFirstNodeSlot;
-  size_t last_used_slot = kFirstNodeSlot;
-  for (size_t n = 0; n < nodes.size(); ++n) {
-    BuildNode& node = nodes[n];
-    if (node.first_child != 0) {
-      const uint8_t first_child_byte = nodes[node.first_child].byte;
-      while (is_slot_used[search_start]) {
-        ++search_start;
-      }
-      size_t tried_count = 0;
-      for (size_t first_child_slot = search_start;; ++first_child_slot) {
-        // Where many slots are taken, most nodes do not fit. Later nodes start
-        // their search after such a region, or the build takes quadratic time.
-        if (++tried_count == 64) {
-          search_start = first_child_slot;
-        }
-        if (first_child_slot + 2 * 256 > slot_capacity) {
-          slot_capacity *= 2;
-          slots_.resize(slot_capacity, kUnusedSlot);
-          is_slot_used.resize(slot_capacity, 0);
-          is_base_used.resize(slot_capacity, 0);
-        }
-        if (is_slot_used[first_child_slot]) {
-          continue;
-        }
-        const size_t base = first_child_slot - first_child_byte;
-        if (is_base_used[base]) {
-          continue;
-        }
-        bool are_all_slots_free = true;
-        for (uint32_t child = node.first_child; child != 0;
-             child = nodes[child].next_sibling) {
-          if (is_slot_used[base + nodes[child].byte]) {
-            are_all_slots_free = false;
-            break;
-          }
-        }
-        if (are_all_slots_free) {
-          node.base = static_cast<uint32_t>(base);
-          break;
-        }
-      }
-      is_base_used[node.base] = 1;
-      for (uint32_t child = node.first_child; child != 0;
-           child = nodes[child].next_sibling) {
-        const size_t slot = node.base + nodes[child].byte;
-        is_slot_used[slot] = 1;
-        nodes[child].slot = static_cast<uint32_t>(slot);
-        last_used_slot = std::max(last_used_slot, slot);
-      }
-    }
-    if (n == 0) {
-      continue;  // The root has no slot: a token starts at first_byte_slots_.
-    }
-    const uint64_t slot_content =
-        node.base | (static_cast<uint64_t>(node.longest_token) << kTokenShift) |
-        (static_cast<uint64_t>(node.depth - node.longest_token_length)
-         << kBytesPastTokenShift) |
-        (static_cast<uint64_t>(node.byte) << kByteShift);
-    slots_[node.slot] = slot_content;
-    if (node.parent == 0) {
-      if (node.longest_token_length != 1) {
-        throw ParquetException("The tokenizer needs a token for every byte value");
-      }
-      first_byte_slots_[node.byte] = slot_content;
-    }
-  }
-  if (nodes[0].first_child == 0 || nodes.size() < 257) {
-    throw ParquetException("The tokenizer needs a token for every byte value");
-  }
-  size_t depth_one_count = 0;
+  // Every byte value must be a token: the root has 256 children, and a token ends
+  // in each of them.
+  size_t single_byte_token_count = 0;
   for (uint32_t child = nodes[0].first_child; child != 0;
        child = nodes[child].next_sibling) {
-    ++depth_one_count;
+    single_byte_token_count += nodes[child].longest_token_length == 1 ? 1 : 0;
   }
-  if (depth_one_count != 256) {
+  if (single_byte_token_count != 256) {
     throw ParquetException("The tokenizer needs a token for every byte value");
   }
-  slots_.resize(last_used_slot + 1 + 256, kUnusedSlot);
-  slots_.shrink_to_fit();
 
-#ifdef PARQUET_TOKENIZER_HAS_AVX2
-  if (slots_.size() <= kTransitionBaseMask && __builtin_cpu_supports("avx2")) {
-    transitions_.resize(slots_.size());
-    token_of_slot_.resize(slots_.size());
-    for (size_t slot = 0; slot < slots_.size(); ++slot) {
-      const uint64_t content = slots_[slot];
-      transitions_[slot] =
-          static_cast<uint32_t>(content) |
-          (static_cast<uint32_t>((content >> kBytesPastTokenShift) & kBytesPastTokenMask)
-           << kTransitionBytesPastTokenShift) |
-          (static_cast<uint32_t>(content >> kByteShift) << kTransitionByteShift);
-      token_of_slot_[slot] = static_cast<uint16_t>(content >> kTokenShift);
-    }
-    root_base_ = nodes[0].base;
-    form_choice_ = kAvx2Form;
+  // Lay the trie out as a table. The children of the root get their fixed bases
+  // first. These are 256 apart, so the entries of their children cannot collide.
+  TableLayout layout(&nodes);
+  for (uint32_t child = nodes[0].first_child; child != 0;
+       child = nodes[child].next_sibling) {
+    layout.TakeBase(
+        &nodes[child],
+        kFirstLevelBase + (static_cast<size_t>(nodes[child].byte) << kFirstLevelShift));
   }
-#endif
-}
-
-namespace {
-
-constexpr size_t kNoRow = ~size_t{0};
-
-/// One trie step of a lane: looks at the next byte, and either goes on to the
-/// child node or ends the token and starts the next one. Returns the end of the
-/// token when one ended, else nullptr.
-///
-/// The step does not check the end of the row, so a token can take bytes that
-/// follow the row. The caller sees that from the returned end and repairs it.
-inline const uint8_t* StepLane(const uint64_t* slots, const uint64_t* first_byte_slots,
-                               const uint8_t*& position, uint64_t& node,
-                               uint32_t*& next_token_id) {
-  const uint64_t byte = *position;
-  const uint64_t child = slots[static_cast<uint32_t>(node) + byte];
-  // Written in every step, kept only when the token ends here: a store is cheaper
-  // than a branch that the processor cannot predict.
-  *next_token_id = static_cast<uint16_t>(node >> kTokenShift);
-  // The walk may be past the end of the longest token; the next token starts
-  // right after that token.
-  const uint8_t* const token_end =
-      position - ((node >> kBytesPastTokenShift) & kBytesPastTokenMask);
-  const uint64_t node_of_next_token = first_byte_slots[*token_end];
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  // Conditional moves, written out: compilers turn the selects below into a
-  // branch on the data, which the processor mispredicts about once per token.
-  uint64_t new_node = node_of_next_token;
-  const uint8_t* new_position = token_end;
-  uint32_t* new_next_token_id = next_token_id + 1;
-  const uint8_t* ended_token_end = token_end;
-  const uint8_t* const no_token_end = nullptr;
-  __asm__(
-      "cmp %[byte], %[child_byte]\n\t"
-      "cmove %[child], %[new_node]\n\t"
-      "cmove %[position], %[new_position]\n\t"
-      "cmove %[next_token_id], %[new_next_token_id]\n\t"
-      "cmove %[no_token_end], %[ended_token_end]"
-      : [new_node] "+r"(new_node), [new_position] "+r"(new_position),
-        [new_next_token_id] "+r"(new_next_token_id),
-        [ended_token_end] "+r"(ended_token_end)
-      : [byte] "r"(byte), [child_byte] "r"(child >> kByteShift), [child] "r"(child),
-        [position] "r"(position), [next_token_id] "r"(next_token_id),
-        [no_token_end] "r"(no_token_end)
-      : "cc");
-  node = new_node;
-  position = new_position + 1;
-  next_token_id = new_next_token_id;
-  return ended_token_end;
-#else
-  const bool is_child = (child >> kByteShift) == byte;
-  node = is_child ? child : node_of_next_token;
-  next_token_id += is_child ? 0 : 1;
-  const uint8_t* const ended_token_end = is_child ? nullptr : token_end;
-  position = (is_child ? position : token_end) + 1;
-  return ended_token_end;
-#endif
-}
-
-}  // namespace
-
-void GreedyTokenizer::FinishRow(Lane* lane, uint32_t* token_counts) const {
-  // StepLane() has already moved to the byte after the first byte of what it took
-  // for the next token.
-  const uint8_t* const last_token_end = lane->position - 1;
-  if (last_token_end > lane->row_end) {
-    // The last token took bytes after the row. Split the rest of the row again,
-    // this time with a walk that stops at the end of the row.
-    --lane->next_token_id;
-    const uint8_t* position = last_token_end - token_lengths_[*lane->next_token_id];
-    while (position != lane->row_end) {
-      uint64_t node = first_byte_slots_[*position];
-      size_t depth = 1;
-      for (; position + depth != lane->row_end; ++depth) {
-        const uint64_t byte = position[depth];
-        const uint64_t child = slots_[static_cast<uint32_t>(node) + byte];
-        if ((child >> kByteShift) != byte) {
-          break;
-        }
-        node = child;
-      }
-      *lane->next_token_id++ = static_cast<uint16_t>(node >> kTokenShift);
-      position += depth - ((node >> kBytesPastTokenShift) & kBytesPastTokenMask);
-    }
-  }
-  token_counts[lane->row] =
-      static_cast<uint32_t>(lane->next_token_id - lane->first_token_id);
-}
-
-void GreedyTokenizer::TokenizeRowsWithReadableTail(const uint8_t* first_row_bytes,
-                                                   const uint32_t* offsets,
-                                                   size_t num_rows, uint32_t* token_ids,
-                                                   uint32_t* token_counts) const {
-  const uint64_t* const slots = slots_.data();
-  const uint64_t* const first_byte_slots = first_byte_slots_;
-  size_t next_row = 0;
-  // Gives the lane the next row that has bytes. Returns false when no row is left.
-  const auto take_next_row = [&](Lane& lane) {
-    while (next_row < num_rows) {
-      const size_t row = next_row++;
-      const uint32_t row_start = offsets[row] - offsets[0];
-      const uint32_t row_size = offsets[row + 1] - offsets[row];
-      if (row_size == 0) {
-        token_counts[row] = 0;
-        continue;
-      }
-      const uint8_t* const row_bytes = first_row_bytes + row_start;
-      lane = Lane{row_bytes + 1, row_bytes + row_size, first_byte_slots[*row_bytes],
-                  token_ids + row_start, token_ids + row_start, row};
-      return true;
-    }
-    lane.row = kNoRow;
-    return false;
-  };
-
-  // Every lane is a local variable of its own, so that the compiler keeps the
-  // lane state in registers during the loop.
-  Lane lane0, lane1, lane2, lane3, lane4;
-  Lane* const lanes[kLaneCount] = {&lane0, &lane1, &lane2, &lane3, &lane4};
-  bool has_every_lane_a_row = true;
-  for (Lane* lane : lanes) {
-    has_every_lane_a_row &= take_next_row(*lane);
-  }
-// One step of a lane. Leaves the loop when the row of the lane is finished and no
-// row is left for it.
-#define PARQUET_TOKENIZER_LANE_TURN(lane)                                          \
-  {                                                                                \
-    const uint8_t* const token_end =                                               \
-        StepLane(slots, first_byte_slots, lane.position, lane.node,                \
-                 lane.next_token_id);                                              \
-    if (ARROW_PREDICT_FALSE(token_end >= lane.row_end)) {                          \
-      FinishRow(&lane, token_counts);                                              \
-      if (!take_next_row(lane)) break;                                             \
-    }                                                                              \
-  }
-  if (has_every_lane_a_row) {
-    for (;;) {
-      PARQUET_TOKENIZER_LANE_TURN(lane0)
-      PARQUET_TOKENIZER_LANE_TURN(lane1)
-      PARQUET_TOKENIZER_LANE_TURN(lane2)
-      PARQUET_TOKENIZER_LANE_TURN(lane3)
-      PARQUET_TOKENIZER_LANE_TURN(lane4)
-    }
-  }
-#undef PARQUET_TOKENIZER_LANE_TURN
-  // The rows that the other lanes still hold are finished one after the other.
-  for (Lane* lane : lanes) {
-    if (lane->row == kNoRow) {
+  // Every other node with children gets the first base at which the entries of
+  // all its children are free.
+  size_t search_start = 1;
+  for (BuildNode& node : nodes) {
+    if (node.first_child == 0 || node.base != kNoBase) {
       continue;
     }
-    while (StepLane(slots, first_byte_slots, lane->position, lane->node,
-                    lane->next_token_id) < lane->row_end) {
-    }
-    FinishRow(lane, token_counts);
-  }
-}
-
-#ifdef PARQUET_TOKENIZER_HAS_AVX2
-
-uint32_t GreedyTokenizer::SplitRestOfRowIntoSlots(const uint8_t* row_bytes,
-                                                  uint32_t position, uint32_t row_end,
-                                                  uint32_t transition, uint32_t slot,
-                                                  uint32_t* slot_indexes) const {
-  uint32_t token_count = 0;
-  for (;;) {
-    if (position < row_end) {
-      const uint32_t byte = row_bytes[position];
-      const uint32_t child = (transition & kTransitionBaseMask) + byte;
-      const uint32_t child_transition = transitions_[child];
-      if ((child_transition >> kTransitionByteShift) == byte) {
-        transition = child_transition;
-        slot = child;
-        ++position;
-        continue;
+    size_t base = search_start;
+    for (size_t failed_tries = 1; !layout.IsBaseFreeFor(node, base); ++failed_tries) {
+      ++base;
+      // The table is dense up to here. Later nodes do not search it again, or
+      // laying out a large trie would take quadratic time.
+      if (failed_tries == 64) {
+        search_start = base;
       }
     }
-    // No child, or the row ends. Slot 0 stands for the root, where no token ends.
-    if (slot != 0) {
-      slot_indexes[token_count++] = slot;
-      position -= (transition >> kTransitionBytesPastTokenShift) & kBytesPastTokenMask;
-      transition = root_base_;
-      slot = 0;
-    }
-    if (position >= row_end) {
-      return token_count;
-    }
+    layout.TakeBase(&node, base);
   }
-}
-
-// Each of the kAvx2Lanes lanes holds: the position of the next byte and the end of
-// its row (as offsets from first_row_bytes), the transition entry and the slot
-// index of its node, and the index where its next token goes.
-//
-// One step of a group of eight lanes: gather the next byte of every lane, gather
-// the transition entry of the child for that byte, and compare. A lane with a
-// child goes on to it. A lane without one writes the slot of its node as a token,
-// moves back to the end of that token, and continues from the root; the root is a
-// node like any other here, so that a step needs no third gather for the first
-// byte of the next token.
-__attribute__((target("avx2"))) void GreedyTokenizer::TokenizeRowsWithAvx2(
-    const uint8_t* first_row_bytes, const uint32_t* offsets, size_t num_rows,
-    uint32_t* slot_indexes, uint32_t* token_counts) const {
-  const uint32_t first_offset = offsets[0];
-  // The slot indexes of the tokens of row r start at index offsets[r] - first_offset.
-  // A lane writes one entry in every step and keeps it only when a token ends; this
-  // never reaches the entries of the next row, because a row that is not finished
-  // has fewer tokens than bytes.
-  const int* const transitions = reinterpret_cast<const int*>(transitions_.data());
-
-  // The lane state as arrays. The loop keeps it in vectors, and only stores and
-  // loads the arrays when a lane gets a new row.
-  alignas(32) uint32_t position_of[kAvx2Lanes];
-  alignas(32) uint32_t row_end_of[kAvx2Lanes];
-  alignas(32) uint32_t transition_of[kAvx2Lanes];
-  alignas(32) uint32_t slot_of[kAvx2Lanes];
-  alignas(32) uint32_t next_token_of[kAvx2Lanes];
-  uint32_t first_token_of[kAvx2Lanes];
-  size_t row_of[kAvx2Lanes];
-  size_t next_row = 0;
-  // Gives the lane the next row that has bytes. Returns false when no row is left.
-  const auto take_next_row = [&](int lane) {
-    while (next_row < num_rows) {
-      const size_t row = next_row++;
-      if (offsets[row] == offsets[row + 1]) {
-        token_counts[row] = 0;
-        continue;
-      }
-      position_of[lane] = offsets[row] - first_offset;
-      row_end_of[lane] = offsets[row + 1] - first_offset;
-      transition_of[lane] = root_base_;
-      slot_of[lane] = 0;
-      next_token_of[lane] = first_token_of[lane] = offsets[row] - first_offset;
-      row_of[lane] = row;
-      return true;
-    }
-    row_of[lane] = kNoRow;
-    return false;
-  };
-  bool has_every_lane_a_row = true;
-  for (int lane = 0; lane < kAvx2Lanes; ++lane) {
-    has_every_lane_a_row &= take_next_row(lane);
-  }
-
-  if (has_every_lane_a_row) {
-    const __m256i byte_mask = _mm256_set1_epi32(0xFF);
-    const __m256i base_mask = _mm256_set1_epi32(kTransitionBaseMask);
-    const __m256i bytes_past_token_mask = _mm256_set1_epi32(kBytesPastTokenMask);
-    const __m256i root_transition = _mm256_set1_epi32(static_cast<int>(root_base_));
-    const __m256i one = _mm256_set1_epi32(1);
-    const __m256i zero = _mm256_setzero_si256();
-    __m256i position[kAvx2Groups], row_end[kAvx2Groups], transition[kAvx2Groups];
-    __m256i slot[kAvx2Groups], next_token[kAvx2Groups];
-    const auto load = [](const uint32_t* values) {
-      return _mm256_load_si256(reinterpret_cast<const __m256i*>(values));
-    };
-    const auto store = [](uint32_t* values, __m256i vector) {
-      _mm256_store_si256(reinterpret_cast<__m256i*>(values), vector);
-    };
-    for (int group = 0; group < kAvx2Groups; ++group) {
-      position[group] = load(position_of + 8 * group);
-      row_end[group] = load(row_end_of + 8 * group);
-      transition[group] = load(transition_of + 8 * group);
-      slot[group] = load(slot_of + 8 * group);
-      next_token[group] = load(next_token_of + 8 * group);
-    }
-    for (bool is_row_left = true; is_row_left;) {
-      for (int group = 0; group < kAvx2Groups; ++group) {
-        // The gather reads 4 bytes at each position; only the first one is used.
-        const __m256i byte = _mm256_and_si256(
-            _mm256_i32gather_epi32(reinterpret_cast<const int*>(first_row_bytes),
-                                   position[group], 1),
-            byte_mask);
-        const __m256i child =
-            _mm256_add_epi32(_mm256_and_si256(transition[group], base_mask), byte);
-        const __m256i child_transition = _mm256_i32gather_epi32(transitions, child, 4);
-        const __m256i has_child = _mm256_cmpeq_epi32(
-            _mm256_srli_epi32(child_transition, kTransitionByteShift), byte);
-        // AVX2 has no instruction that stores to eight addresses, so the slot of
-        // every lane is stored one by one. Stored in every step and kept only when a
-        // token ends, as in the plain form.
-        alignas(32) uint32_t next_token_now[8];
-        alignas(32) uint32_t slot_now[8];
-        store(next_token_now, next_token[group]);
-        store(slot_now, slot[group]);
-        for (int i = 0; i < 8; ++i) {
-          slot_indexes[next_token_now[i]] = slot_now[i];
-        }
-        // A lane at the root has no token to end: it only takes its first byte.
-        const __m256i is_at_root = _mm256_cmpeq_epi32(slot[group], zero);
-        const __m256i ends_token =
-            _mm256_andnot_si256(_mm256_or_si256(has_child, is_at_root), one);
-        const __m256i token_end = _mm256_sub_epi32(
-            position[group],
-            _mm256_and_si256(
-                _mm256_srli_epi32(transition[group], kTransitionBytesPastTokenShift),
-                bytes_past_token_mask));
-        // The walk does not look at the end of the row. A token that ends at or after
-        // it finishes the row; one that ends after it is replaced below.
-        const __m256i ends_row = _mm256_and_si256(
-            _mm256_cmpgt_epi32(ends_token, zero),
-            _mm256_cmpgt_epi32(token_end, _mm256_sub_epi32(row_end[group], one)));
-        next_token[group] = _mm256_add_epi32(next_token[group], ends_token);
-        position[group] = _mm256_blendv_epi8(
-            token_end, _mm256_add_epi32(position[group], one), has_child);
-        transition[group] =
-            _mm256_blendv_epi8(root_transition, child_transition, has_child);
-        slot[group] = _mm256_and_si256(child, has_child);
-
-        const uint32_t lanes_with_finished_row =
-            static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(ends_row)));
-        if (ARROW_PREDICT_FALSE(lanes_with_finished_row != 0)) {
-          store(position_of + 8 * group, position[group]);
-          store(next_token_of + 8 * group, next_token[group]);
-          for (uint32_t lanes = lanes_with_finished_row; lanes != 0;
-               lanes &= lanes - 1) {
-            const int lane = 8 * group + __builtin_ctz(lanes);
-            uint32_t token_count = next_token_of[lane] - first_token_of[lane];
-            if (position_of[lane] > row_end_of[lane]) {
-              // The last token took bytes after the row. Split the row again from
-              // the start of that token, this time only to the end of the row.
-              uint32_t* const last_token = slot_indexes + next_token_of[lane] - 1;
-              const uint32_t last_token_length =
-                  token_lengths_[token_of_slot_[*last_token]];
-              token_count = token_count - 1 +
-                            SplitRestOfRowIntoSlots(first_row_bytes,
-                                                    position_of[lane] - last_token_length,
-                                                    row_end_of[lane], root_base_, 0,
-                                                    last_token);
-            }
-            token_counts[row_of[lane]] = token_count;
-            is_row_left &= take_next_row(lane);
-          }
-          if (!is_row_left) {
-            // The lanes that still have a row are finished after the loop, from
-            // the arrays. The lanes of this group whose row ended have their state
-            // there already.
-            for (int g = 0; g < kAvx2Groups; ++g) {
-              alignas(32) uint32_t position_now[8];
-              alignas(32) uint32_t next_token_after_step[8];
-              alignas(32) uint32_t transition_now[8];
-              alignas(32) uint32_t slot_after_step[8];
-              store(position_now, position[g]);
-              store(next_token_after_step, next_token[g]);
-              store(transition_now, transition[g]);
-              store(slot_after_step, slot[g]);
-              for (int i = 0; i < 8; ++i) {
-                const bool has_new_state =
-                    g == group && ((lanes_with_finished_row >> i) & 1) != 0;
-                if (!has_new_state) {
-                  position_of[8 * g + i] = position_now[i];
-                  next_token_of[8 * g + i] = next_token_after_step[i];
-                  transition_of[8 * g + i] = transition_now[i];
-                  slot_of[8 * g + i] = slot_after_step[i];
-                }
-              }
-            }
-            break;
-          }
-          // Load the state of the lanes with a new row. For the other lanes of the
-          // group the arrays hold the same values as the vectors, except for their
-          // node, which is kept from the vectors.
-          alignas(32) uint32_t is_new_of[8];
-          for (int i = 0; i < 8; ++i) {
-            is_new_of[i] = ((lanes_with_finished_row >> i) & 1) != 0 ? ~uint32_t{0} : 0;
-          }
-          const __m256i is_new = load(is_new_of);
-          position[group] = load(position_of + 8 * group);
-          row_end[group] = load(row_end_of + 8 * group);
-          next_token[group] = load(next_token_of + 8 * group);
-          transition[group] = _mm256_blendv_epi8(transition[group], root_transition, is_new);
-          slot[group] = _mm256_andnot_si256(is_new, slot[group]);
-        }
-      }
-    }
-  }
-  // Without vectors: the rows that lanes still hold when no row is left to take.
-  for (int lane = 0; lane < kAvx2Lanes; ++lane) {
-    if (row_of[lane] == kNoRow) {
+  // A node without children needs no free entries, only a base that no other node
+  // has. No entry at base + x holds the byte x then, so a walk finds no child, and
+  // the base alone still says which node it is.
+  size_t next_base = 1;
+  for (BuildNode& node : nodes) {
+    if (node.base != kNoBase) {
       continue;
     }
-    const uint32_t tokens_so_far = next_token_of[lane] - first_token_of[lane];
-    // The lane may have walked past the end of its row, so its current token is
-    // split again from its start: the node of the lane is as many bytes deep as its
-    // longest token has, plus the bytes the walk is past that token.
-    uint32_t token_start = position_of[lane];
-    if (slot_of[lane] != 0) {
-      token_start -= token_lengths_[token_of_slot_[slot_of[lane]]] +
-                     ((transition_of[lane] >> kTransitionBytesPastTokenShift) &
-                      kBytesPastTokenMask);
+    while (!layout.IsBaseFreeFor(node, next_base)) {
+      ++next_base;
     }
-    token_counts[row_of[lane]] =
-        tokens_so_far + SplitRestOfRowIntoSlots(first_row_bytes, token_start,
-                                                row_end_of[lane], root_base_, 0,
-                                                slot_indexes + next_token_of[lane]);
+    layout.TakeBase(&node, next_base);
+  }
+
+  const size_t table_size = layout.table_size();
+  token_of_base_.assign(table_size, 0);
+  for (const BuildNode& node : nodes) {
+    token_of_base_[node.base] = node.longest_token;
+  }
+  root_base_ = nodes[0].base;
+  if (table_size < NarrowWord::kMaxTableSize) {
+    narrow_table_ = MakeTable<NarrowWord>(nodes, table_size);
+    use_vector_walk_ = HWY_DYNAMIC_DISPATCH(HasVectorWalk)();
+  } else {
+    wide_table_ = MakeTable<WideWord>(nodes, table_size);
   }
 }
 
-#endif  // PARQUET_TOKENIZER_HAS_AVX2
-
-bool GreedyTokenizer::UseOnlyOneFormForTesting(bool use_avx2_form) {
-  if (use_avx2_form && transitions_.empty()) {
+bool GreedyTokenizer::UseOnlyOneFormForTesting(bool use_vector_walk) {
+  if (use_vector_walk &&
+      (narrow_table_.empty() || !HWY_DYNAMIC_DISPATCH(HasVectorWalk)())) {
     return false;
   }
-  form_choice_ = use_avx2_form ? kAvx2FormForEveryCall : kPlainForm;
+  use_vector_walk_ = use_vector_walk;
   return true;
 }
 
-const uint16_t* GreedyTokenizer::TokenizeRowsWithFastestForm(
-    const uint8_t* first_row_bytes, const uint32_t* offsets, size_t num_rows,
-    uint32_t* entries, uint32_t* token_counts) const {
-#ifdef PARQUET_TOKENIZER_HAS_AVX2
-  const size_t byte_count = num_rows == 0 ? 0 : offsets[num_rows] - offsets[0];
-  // The AVX2 form keeps positions as signed 32 bit offsets from the first row.
-  const int choice = form_choice_;
-  const bool can_use_avx2 =
-      !transitions_.empty() && byte_count < (size_t{1} << 30) &&
-      (num_rows >= kMinRowsForAvx2 || choice == kAvx2FormForEveryCall);
-  if (can_use_avx2) {
-    if (choice == kAvx2Form || choice == kAvx2FormForEveryCall) {
-      TokenizeRowsWithAvx2(first_row_bytes, offsets, num_rows, entries, token_counts);
-      return token_of_slot_.data();
-    }
-  }
-#endif
-  TokenizeRowsWithReadableTail(first_row_bytes, offsets, num_rows, entries,
-                               token_counts);
-  return nullptr;
-}
-
 const uint16_t* GreedyTokenizer::TokenizeIntoEntries(const uint8_t* bytes,
-                                                    size_t bytes_size,
-                                                    const uint32_t* offsets,
-                                                    size_t num_rows, uint32_t* entries,
-                                                    uint32_t* token_counts) const {
-  if (num_rows == 0) {
-    return nullptr;
-  }
+                                                     size_t bytes_size,
+                                                     const uint32_t* offsets,
+                                                     size_t num_rows, uint32_t* entries,
+                                                     uint32_t* token_counts) const {
   for (size_t row = 0; row < num_rows; ++row) {
     if (offsets[row] > offsets[row + 1]) {
       throw ParquetException("The row offsets do not ascend");
     }
   }
-  if (offsets[num_rows] > bytes_size) {
+  if (num_rows > 0 && offsets[num_rows] > bytes_size) {
     throw ParquetException("The row offsets end after the bytes");
   }
-  // A walk reads up to kReadableTailBytes bytes after the row. The last rows do not
-  // have that many bytes after them and are tokenized apart, below.
+  // The fast walks read up to kReadableTailBytes bytes after a row. The last rows
+  // of `bytes` do not have that many bytes after them and are split apart, below.
   size_t rows_with_readable_tail = num_rows;
   while (rows_with_readable_tail > 0 &&
          offsets[rows_with_readable_tail] + kReadableTailBytes > bytes_size) {
     --rows_with_readable_tail;
   }
-  const uint16_t* const token_of_entry = TokenizeRowsWithFastestForm(
-      bytes + offsets[0], offsets, rows_with_readable_tail, entries, token_counts);
-  if (rows_with_readable_tail == num_rows) {
-    return token_of_entry;
-  }
-  if (token_of_entry != nullptr) {
-#ifdef PARQUET_TOKENIZER_HAS_AVX2
-    // The entries are slot indexes. This walk looks at the end of the row, so it
-    // reads no byte after it.
-    for (size_t row = rows_with_readable_tail; row < num_rows; ++row) {
-      token_counts[row] =
-          SplitRestOfRowIntoSlots(bytes, offsets[row], offsets[row + 1], root_base_, 0,
-                                  entries + (offsets[row] - offsets[0]));
+  const RowQueue rows{offsets, rows_with_readable_tail, entries, token_counts};
+  if (!narrow_table_.empty()) {
+    const Trie<NarrowWord> trie{narrow_table_.data(), token_of_base_.data(),
+                                token_lengths_.data(),
+                                NarrowWord::Make(root_base_, 0, kNotANode)};
+    // The vector walk keeps offsets as signed 32 bit numbers.
+    const bool can_use_vector_walk =
+        use_vector_walk_ && num_rows > 0 &&
+        offsets[num_rows] + kReadableTailBytes < (uint32_t{1} << 31);
+    if (can_use_vector_walk) {
+      HWY_DYNAMIC_DISPATCH(SplitRowsVector)(trie, bytes, rows);
+    } else {
+      SplitRowsScalar(trie, bytes, rows);
     }
-#endif
-    return token_of_entry;
+    for (size_t row = rows_with_readable_tail; row < num_rows; ++row) {
+      token_counts[row] = SplitChecked(trie, bytes, offsets[row], offsets[row + 1],
+                                       entries + (offsets[row] - offsets[0]));
+    }
+  } else {
+    const Trie<WideWord> trie{wide_table_.data(), token_of_base_.data(),
+                              token_lengths_.data(),
+                              WideWord::Make(root_base_, 0, kNotANode)};
+    SplitRowsScalar(trie, bytes, rows);
+    for (size_t row = rows_with_readable_tail; row < num_rows; ++row) {
+      token_counts[row] = SplitChecked(trie, bytes, offsets[row], offsets[row + 1],
+                                       entries + (offsets[row] - offsets[0]));
+    }
   }
-  // The entries are token ids: tokenize the last rows with the plain form, in a
-  // copy with zeros after it. The zeros can become part of a token like the bytes
-  // of a next row, and FinishRow() repairs that.
-  const uint32_t copy_start = offsets[rows_with_readable_tail];
-  const size_t copy_size = offsets[num_rows] - copy_start;
-  std::vector<uint8_t> last_rows(copy_size + kReadableTailBytes, 0);
-  std::memcpy(last_rows.data(), bytes + copy_start, copy_size);
-  TokenizeRowsWithReadableTail(last_rows.data(), offsets + rows_with_readable_tail,
-                               num_rows - rows_with_readable_tail,
-                               entries + (copy_start - offsets[0]),
-                               token_counts + rows_with_readable_tail);
-  return nullptr;
+  return token_of_base_.data();
 }
 
 void GreedyTokenizer::Tokenize(const uint8_t* bytes, size_t bytes_size,
@@ -791,11 +1064,35 @@ void GreedyTokenizer::Tokenize(const uint8_t* bytes, size_t bytes_size,
   for (size_t row = 0; row < num_rows; ++row) {
     const uint32_t row_start = offsets[row] - offsets[0];
     for (uint32_t i = 0; i < token_counts[row]; ++i) {
-      const uint32_t entry = entries[row_start + i];
-      token_ids[row_start + i] =
-          token_of_entry != nullptr ? token_of_entry[entry] : static_cast<uint16_t>(entry);
+      token_ids[row_start + i] = token_of_entry[entries[row_start + i]];
     }
   }
 }
 
+std::vector<std::string> GreedyTokenizer::VectorWalksForTesting() {
+  std::vector<std::string> names;
+  for (const int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    hwy::SetSupportedTargetsForTest(target);
+    if (HWY_DYNAMIC_DISPATCH(HasVectorWalk)()) {
+      names.emplace_back(hwy::TargetName(target));
+    }
+  }
+  hwy::SetSupportedTargetsForTest(0);
+  return names;
+}
+
+void GreedyTokenizer::UseVectorWalkForTesting(const std::string& name) {
+  // Zero means every instruction set of the processor. While one set is forced,
+  // Highway lists only that one, so the choice is taken back first.
+  hwy::SetSupportedTargetsForTest(0);
+  int64_t only_target = 0;
+  for (const int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    if (name == hwy::TargetName(target)) {
+      only_target = target;
+    }
+  }
+  hwy::SetSupportedTargetsForTest(only_target);
+}
+
 }  // namespace parquet::symbol_table
+#endif  // HWY_ONCE

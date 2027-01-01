@@ -432,18 +432,10 @@ bool StaticSymbolTable::EncodeRows(const uint8_t* bytes, const uint32_t* offsets
     int32_t* const chunk_end_offsets = end_offsets->data() + chunk_start;
     const ChunkOfEntries chunk{entries.data(), chunk_offsets, token_counts.data(),
                                chunk_rows};
-    size_t chunk_code_bytes;
-    if (token_of_entry != nullptr) {
-      chunk_code_bytes = WriteCodesOfChunk(
-          type_, chunk, [token_of_entry](uint32_t entry) { return token_of_entry[entry]; },
-          symbol_count, escaped_bytes_.data(), code_bytes_size, chunk_out,
-          chunk_end_offsets);
-    } else {
-      chunk_code_bytes = WriteCodesOfChunk(
-          type_, chunk, [](uint32_t entry) { return static_cast<uint16_t>(entry); },
-          symbol_count, escaped_bytes_.data(), code_bytes_size, chunk_out,
-          chunk_end_offsets);
-    }
+    const size_t chunk_code_bytes = WriteCodesOfChunk(
+        type_, chunk, [token_of_entry](uint32_t entry) { return token_of_entry[entry]; },
+        symbol_count, escaped_bytes_.data(), code_bytes_size, chunk_out,
+        chunk_end_offsets);
     code_bytes_size += chunk_code_bytes;
     if (code_bytes_size > max_code_bytes) {
       return false;

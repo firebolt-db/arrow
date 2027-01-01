@@ -21,32 +21,41 @@
 // turn values into codes.
 //
 // How it works:
-// - The tokens are stored in a trie: a tree with one node for every string that
-//   starts a token. The children of a node are indexed by the next byte. Every
-//   node knows the longest token on the way from the root to it.
-// - To find a token, the tokenizer walks down the trie with the next bytes until
-//   there is no child, and takes the longest token the last node knows.
-// - Several rows are tokenized at the same time, one trie step per row in turn
-//   (each such row is a "lane"). The steps of different rows do not depend on each
-//   other, so the processor works on them in parallel. A step has no branch that
-//   depends on the data, because the processor could not predict it.
-//
-// On x86-64 processors with AVX2 there is a second form of the same walk that
-// steps 32 rows at once with vector instructions (see TokenizeRowsWithAvx2). How
-// fast it is depends on how fast the processor reads many table entries with one
-// "gather" instruction. It is used whenever the processor has AVX2: measured, it
-// is faster than the plain form on Raptor Lake for every code width (1.05 to 1.25
-// times) and on Ice Lake server processors for tables with 12 and 16 bit codes
-// (1.3 to 1.6 times). Both forms give the same tokens.
-//
-// The trie is a "double array": all nodes live in one array of slots, and the
-// child of a node for byte c is the slot at index base + c, where base is a number
-// chosen per node so that the children of different nodes do not collide.
+// - A trie walk without a second pass. The tokens are stored in a trie: a tree
+//   with one node for every string that starts a token. Finding the longest token
+//   is a walk from the root, one node per input byte, until the current node has
+//   no child for the next byte. Every node knows the longest token on the way to
+//   it and how many bytes the walk is past the end of that token. So when the
+//   walk ends, the token and the start of the next token are known at once.
+// - One table lookup per byte. The trie is a "double array": all nodes share one
+//   table. A node has a number, its "base", and its child for the byte x is the
+//   table entry base + x. The entry holds the byte that leads to it, so a lookup
+//   that lands on the entry of another node is recognised. Every node has a base
+//   of its own, also a node without children, so the base alone says which node a
+//   walk is in.
+// - Many rows at once. One step of a walk is a table lookup whose address depends
+//   on the step before, so a single walk is limited by the time of one lookup. The
+//   tokenizer walks several rows in turn (each such row is a "lane"), so that the
+//   lookups of different rows overlap. Where the processor has a gather
+//   instruction (AVX2, AVX-512, SVE), four vectors of rows are walked, which are
+//   16 to 64 rows (the "vector walk"). Else 5 rows, or 8 on ARM, are walked with
+//   plain instructions (the "scalar walk"). Both give the same tokens.
+// - One source for all processors. The vector walk is written with the Highway
+//   library (github.com/google/highway), which maps its operations to the
+//   instructions of each instruction set and picks the set of the processor at
+//   run time.
+// - No branch per byte. Whether a token ends at a byte is as hard to predict as
+//   the input. A step does the same work either way: it writes the entry of the
+//   token in every step, and keeps it only if the token ended.
+// - No check of the row end per byte. A walk only looks at the end of its row
+//   when a token ends. A last token that took bytes after its row is split again,
+//   this time up to the end of the row.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -82,84 +91,46 @@ class PARQUET_EXPORT GreedyTokenizer {
   /// entries of row r are written to `entries` from index offsets[r] - offsets[0]
   /// on, token_counts[r] of them; `entries` needs room for one entry per row byte.
   ///
-  /// Returns how to read an entry. nullptr: an entry is a token id. Otherwise a
-  /// table that gives the token id of an entry: id = table[entry]. The table
-  /// belongs to the tokenizer. Which of the two a call returns can differ from
-  /// call to call.
+  /// Returns the table that gives the token id of an entry: id = table[entry]. The
+  /// table belongs to the tokenizer. (An entry is the base of the trie node where
+  /// the token ended.)
   const uint16_t* TokenizeIntoEntries(const uint8_t* bytes, size_t bytes_size,
                                       const uint32_t* offsets, size_t num_rows,
                                       uint32_t* entries, uint32_t* token_counts) const;
 
-  /// For tests: makes every later call use the AVX2 form (also for few rows) or
-  /// the plain form, instead of the form that was measured as faster. Returns
-  /// false, and changes nothing, when the AVX2 form is asked for but cannot be
-  /// used on this processor or for this token set.
-  bool UseOnlyOneFormForTesting(bool use_avx2_form);
+  /// For tests: makes every later call use the vector walk or the scalar walk.
+  /// Returns false, and changes nothing, when the vector walk is asked for but
+  /// cannot be used on this processor or for this token set.
+  bool UseOnlyOneFormForTesting(bool use_vector_walk);
+
+  /// For tests: the names of the instruction sets of this processor for which
+  /// there is a vector walk, for example "AVX3" and "AVX2". A processor has the
+  /// older sets too, and only a test runs the vector walk of an older set.
+  static std::vector<std::string> VectorWalksForTesting();
+
+  /// For tests: makes the vector walk of every tokenizer use the instruction set
+  /// `name`, one of VectorWalksForTesting(). Any other name, such as "", goes back
+  /// to the best set of the processor. Not to be called while another thread
+  /// tokenizes.
+  static void UseVectorWalkForTesting(const std::string& name);
 
  private:
-  /// The state of one row that is being tokenized.
-  struct Lane;
-
-  /// Tokenizes rows that have enough readable bytes after their last byte for
-  /// every form (kReadableTailBytes in the .cc file), with the form that is
-  /// fastest on this processor. `first_row_bytes` points to the first byte of the
-  /// first row, and `offsets`, `entries` and `token_counts` to the entries of
-  /// the first row. Returns what TokenizeIntoEntries() returns.
-  const uint16_t* TokenizeRowsWithFastestForm(const uint8_t* first_row_bytes,
-                                              const uint32_t* offsets, size_t num_rows,
-                                              uint32_t* entries,
-                                              uint32_t* token_counts) const;
-
-  /// The plain form: tokenizes such rows without vector instructions. Writes
-  /// token ids as entries.
-  void TokenizeRowsWithReadableTail(const uint8_t* first_row_bytes,
-                                    const uint32_t* offsets, size_t num_rows,
-                                    uint32_t* token_ids, uint32_t* token_counts) const;
-
-  /// The same as TokenizeRowsWithReadableTail, with AVX2 instructions, but writes
-  /// as entries the slot index of the node where each token ends; token_of_slot_
-  /// gives its token id. Only called when transitions_ is filled and the
-  /// processor has AVX2.
-  void TokenizeRowsWithAvx2(const uint8_t* first_row_bytes, const uint32_t* offsets,
-                            size_t num_rows, uint32_t* slot_indexes,
-                            uint32_t* token_counts) const;
-
-  /// Walks the row bytes [position, row_end) from the node (`transition`, `slot`)
-  /// without vector instructions, and appends the slot index of the node where
-  /// each token ends to `slot_indexes`. Returns the number of tokens. Part of the
-  /// AVX2 form.
-  uint32_t SplitRestOfRowIntoSlots(const uint8_t* row_bytes, uint32_t position,
-                                   uint32_t row_end, uint32_t transition, uint32_t slot,
-                                   uint32_t* slot_indexes) const;
-
-  /// Called when the last token written for the row of `lane` ends at or after the
-  /// end of the row. Replaces a token that took bytes of the next row, and writes
-  /// the token count of the row.
-  void FinishRow(Lane* lane, uint32_t* token_counts) const;
-
-  /// The trie nodes; see the layout of a slot in the .cc file. Slot 0 is not a
-  /// node, and the last 256 slots are unused, so that base + byte is always a
-  /// valid index.
-  std::vector<uint64_t> slots_;
-  /// The slot contents of the 256 nodes of depth 1, by their byte. A copy, so that
-  /// the start of a token costs one read of a small array.
-  uint64_t first_byte_slots_[256];
+  /// The trie as a table of 32 bit words; see NarrowWord in the .cc file. Empty
+  /// when the trie is too large for such words.
+  std::vector<uint32_t> narrow_table_;
+  /// The trie as a table of 64 bit words (WideWord), only filled when
+  /// narrow_table_ is empty. Only the scalar walk reads it.
+  std::vector<uint64_t> wide_table_;
+  /// By base: the id of the longest token on the way to the node.
+  std::vector<uint16_t> token_of_base_;
   /// The length in bytes of every token, by id.
   std::vector<uint8_t> token_lengths_;
-
-  /// For the AVX2 form: the trie with 32 bit slots, at the same indexes as slots_;
-  /// see the layout in the .cc file. Empty when the trie has too many slots for
-  /// that layout, or on other processors: then only the plain form is used.
-  std::vector<uint32_t> transitions_;
-  /// For the AVX2 form: the id of the longest token on the way to each slot.
-  std::vector<uint16_t> token_of_slot_;
-  /// Which form Tokenize() uses; a value of FormChoice in the .cc file. Set by the
-  /// constructor: the AVX2 form when the processor has AVX2 and the trie fits its
-  /// layout, else the plain form. Only UseOnlyOneFormForTesting() changes it later.
-  int form_choice_ = 1;
-  /// For the AVX2 form: the base of the root, which is also the transition entry
-  /// of a lane that starts a token.
+  /// The base of the root of the trie.
   uint32_t root_base_ = 0;
+  /// Whether rows are split with the vector walk. Set by the constructor: true
+  /// when the processor has a gather instruction and the trie fits narrow_table_.
+  /// Only UseOnlyOneFormForTesting() changes it later.
+  bool use_vector_walk_ = false;
 };
 
 }  // namespace parquet::symbol_table
