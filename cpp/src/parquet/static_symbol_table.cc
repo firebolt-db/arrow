@@ -384,6 +384,13 @@ bool StaticSymbolTable::EncodeRows(const uint8_t* bytes, const uint32_t* offsets
   if (num_rows == 0) {
     return true;
   }
+  // The sizes of the buffers below come from the offsets, so these are checked
+  // first.
+  for (size_t row = 0; row < num_rows; ++row) {
+    if (offsets[row] > offsets[row + 1]) {
+      throw ParquetException("The row offsets do not ascend");
+    }
+  }
   const GreedyTokenizer& greedy_tokenizer = tokenizer();
   // An end offset is stored as an int32, so the code bytes of a page must fit one.
   max_code_bytes =

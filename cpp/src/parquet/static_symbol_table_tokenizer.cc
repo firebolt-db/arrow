@@ -21,7 +21,7 @@
 //  1. PARQUET_TOKENIZER_SHARED_PART: what does not depend on the instruction set.
 //  2. The vector walk, once per instruction set, each in a namespace of its own.
 //  3. HWY_ONCE: the functions of GreedyTokenizer, which pick the vector walk for
-//     the processor at run time.
+//     the processor at run time (kVectorWalks).
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "parquet/static_symbol_table_tokenizer.cc"
 #include "hwy/foreach_target.h"  // IWYU pragma: keep
@@ -35,8 +35,11 @@
 
 #  include <algorithm>
 #  include <cstring>
+#  include <limits>
 #  include <numeric>
+#  include <string>
 
+#  include "arrow/util/logging.h"
 #  include "arrow/util/macros.h"
 #  include "parquet/exception.h"
 
@@ -393,23 +396,69 @@ ARROW_FORCE_INLINE uint32_t StepLane(const uint8_t* bytes,
   return PARQUET_TOKENIZER_UNPREDICTABLE(is_child) ? 0 : token_end;
 }
 
-/// Finishes the row of `lane`, whose last token ended at `token_end`, and puts the
-/// lane on its next row; sets lane->row to kNoRow if there is none. Not inlined: it
-/// runs once per row, and inside the loop of the walk it would take registers
-/// from the steps. The lane is passed and returned as a value, so that the loop
-/// never hands out the address of its lanes and the compiler keeps them in
-/// registers.
+/// Finishes the row of `lane`, whose position is where its last token ended, and
+/// puts the lane on its next row. Returns false, and sets lane->row to kNoRow, if
+/// there is none. Not inlined: it runs once per row, and inside the loop of the
+/// walk it would take registers from the steps.
 template <typename Word, typename NextLane>
-ARROW_NOINLINE Lane<Word> NextRowOfLane(const Trie<Word>& trie, const uint8_t* bytes,
-                                        uint32_t token_end, Lane<Word> lane,
-                                        NextLane& next_lane, uint32_t* token_counts) {
-  lane.position = token_end;
-  FinishRow(trie, bytes, lane, token_counts);
-  if (!next_lane(&lane)) {
-    lane.row = kNoRow;
+ARROW_NOINLINE bool NextRowOfLane(const Trie<Word>& trie, const uint8_t* bytes,
+                                  Lane<Word>* lane, NextLane& next_lane,
+                                  uint32_t* token_counts) {
+  FinishRow(trie, bytes, *lane, token_counts);
+  if (!next_lane(lane)) {
+    lane->row = kNoRow;
+    return false;
   }
-  return lane;
+  return true;
 }
+
+// Calls X(i) for the number i of every lane of the scalar walk.
+#  if defined(__aarch64__)
+#    define PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE(X) \
+      X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+static_assert(kScalarLanes == 8,
+              "PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE lists the lanes");
+#  else
+#    define PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE(X) X(0) X(1) X(2) X(3) X(4)
+static_assert(kScalarLanes == 5,
+              "PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE lists the lanes");
+#  endif
+
+// What a step changes of lane i: local variables of their own, whose address is
+// never taken, so that the compiler keeps them in registers during the loop. The
+// rest of the lane stays in lanes[i], in memory: the registers are too few for all
+// of it, and a step only reads the end of the row from there.
+#  define PARQUET_TOKENIZER_LANE_STATE(i)        \
+    uint32_t position##i = lanes[i].position;    \
+    typename Word::Bits word##i = lanes[i].word; \
+    uint32_t* next_entry##i = lanes[i].next_entry;
+
+// One step of lane i. Leaves the loop when the row of the lane is finished and no
+// row is left for it.
+#  define PARQUET_TOKENIZER_LANE_TURN(i)                                       \
+    {                                                                          \
+      const uint32_t token_end =                                               \
+          StepLane<Word>(bytes, table, position##i, word##i, next_entry##i);   \
+      if (ARROW_PREDICT_FALSE(token_end >= lanes[i].end)) {                    \
+        lanes[i].position = token_end;                                         \
+        lanes[i].word = word##i;                                               \
+        lanes[i].next_entry = next_entry##i;                                   \
+        if (!NextRowOfLane(trie, bytes, &lanes[i], next_lane, token_counts)) { \
+          break;                                                               \
+        }                                                                      \
+        position##i = lanes[i].position;                                       \
+        word##i = lanes[i].word;                                               \
+        next_entry##i = lanes[i].next_entry;                                   \
+      }                                                                        \
+    }
+
+// Writes the state of lane i back to lanes[i], unless the lane has no row.
+#  define PARQUET_TOKENIZER_KEEP_LANE_STATE(i) \
+    if (lanes[i].row != kNoRow) {              \
+      lanes[i].position = position##i;         \
+      lanes[i].word = word##i;                 \
+      lanes[i].next_entry = next_entry##i;     \
+    }
 
 /// The scalar walk: splits the rows of the lanes that `next_lane(Lane*)` fills,
 /// until it returns false. A lane can be at the start of its row or at any later
@@ -417,9 +466,9 @@ ARROW_NOINLINE Lane<Word> NextRowOfLane(const Trie<Word>& trie, const uint8_t* b
 template <typename Word, typename NextLane>
 ARROW_NOINLINE void RunLanes(const Trie<Word>& trie, const uint8_t* bytes,
                              NextLane& next_lane, uint32_t* token_counts) {
-  Lane<Word> first_lanes[kScalarLanes];
+  Lane<Word> lanes[kScalarLanes];
   bool has_every_lane_a_row = true;
-  for (Lane<Word>& lane : first_lanes) {
+  for (Lane<Word>& lane : lanes) {
     lane.row = kNoRow;
     if (has_every_lane_a_row && !next_lane(&lane)) {
       lane.row = kNoRow;
@@ -428,58 +477,25 @@ ARROW_NOINLINE void RunLanes(const Trie<Word>& trie, const uint8_t* bytes,
   }
   if (has_every_lane_a_row) {
     const typename Word::Bits* const table = trie.table;
-    // Every lane is a local variable of its own, so that the compiler keeps the
-    // lane state in registers during the loop.
-    Lane<Word> lane0 = first_lanes[0], lane1 = first_lanes[1], lane2 = first_lanes[2],
-               lane3 = first_lanes[3], lane4 = first_lanes[4];
-#  if defined(__aarch64__)
-    Lane<Word> lane5 = first_lanes[5], lane6 = first_lanes[6], lane7 = first_lanes[7];
-#  endif
-// One step of a lane. Leaves the loop when the row of the lane is finished and no
-// row is left for it.
-#  define PARQUET_TOKENIZER_LANE_TURN(lane)                                          \
-    {                                                                                \
-      const uint32_t token_end =                                                     \
-          StepLane<Word>(bytes, table, lane.position, lane.word, lane.next_entry);   \
-      if (ARROW_PREDICT_FALSE(token_end >= lane.end)) {                              \
-        lane = NextRowOfLane(trie, bytes, token_end, lane, next_lane, token_counts); \
-        if (lane.row == kNoRow) {                                                    \
-          break;                                                                     \
-        }                                                                            \
-      }                                                                              \
-    }
+    PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE(PARQUET_TOKENIZER_LANE_STATE)
     for (;;) {
-      PARQUET_TOKENIZER_LANE_TURN(lane0)
-      PARQUET_TOKENIZER_LANE_TURN(lane1)
-      PARQUET_TOKENIZER_LANE_TURN(lane2)
-      PARQUET_TOKENIZER_LANE_TURN(lane3)
-      PARQUET_TOKENIZER_LANE_TURN(lane4)
-#  if defined(__aarch64__)
-      PARQUET_TOKENIZER_LANE_TURN(lane5)
-      PARQUET_TOKENIZER_LANE_TURN(lane6)
-      PARQUET_TOKENIZER_LANE_TURN(lane7)
-#  endif
+      PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE(PARQUET_TOKENIZER_LANE_TURN)
     }
-#  undef PARQUET_TOKENIZER_LANE_TURN
-    first_lanes[0] = lane0;
-    first_lanes[1] = lane1;
-    first_lanes[2] = lane2;
-    first_lanes[3] = lane3;
-    first_lanes[4] = lane4;
-#  if defined(__aarch64__)
-    first_lanes[5] = lane5;
-    first_lanes[6] = lane6;
-    first_lanes[7] = lane7;
-#  endif
+    PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE(PARQUET_TOKENIZER_KEEP_LANE_STATE)
   }
   // The rows that are still in lanes: too few rows to fill the lanes, or the rows
   // that were not finished when the last row was handed out.
-  for (const Lane<Word>& lane : first_lanes) {
+  for (const Lane<Word>& lane : lanes) {
     if (lane.row != kNoRow) {
       FinishStartedRow(trie, bytes, lane, token_counts);
     }
   }
 }
+
+#  undef PARQUET_TOKENIZER_FOR_EACH_SCALAR_LANE
+#  undef PARQUET_TOKENIZER_LANE_STATE
+#  undef PARQUET_TOKENIZER_LANE_TURN
+#  undef PARQUET_TOKENIZER_KEEP_LANE_STATE
 
 /// The scalar walk over the rows of `rows`.
 template <typename Word>
@@ -601,13 +617,13 @@ struct VectorLanes {
 // A vector of SVE has no size at compile time, so it cannot be an array element.
 // The state of each group is therefore a set of variables of its own, and the
 // code of a step is a macro that takes the number of the group.
+//
+// AVX2, AVX-512 and SVE have a gather instruction. The other instruction sets
+// do not and get no vector walk: the scalar walk is used for them.
+#if (HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX2) || HWY_TARGET_IS_SVE
 HWY_BEFORE_NAMESPACE();
 namespace parquet::symbol_table {
 namespace HWY_NAMESPACE {
-
-#if (HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX2) || HWY_TARGET_IS_SVE
-// AVX2, AVX-512 and SVE have a gather instruction. The other instruction sets
-// do not, and for them the scalar walk is used.
 
 namespace hn = hwy::HWY_NAMESPACE;
 
@@ -779,19 +795,11 @@ static_assert(kVectorGroups == 4, "PARQUET_TOKENIZER_FOR_EACH_GROUP lists the gr
 #  define PARQUET_TOKENIZER_STEP_2(group) PARQUET_TOKENIZER_STEP(group, 2)
 #  define PARQUET_TOKENIZER_STEP_3(group) PARQUET_TOKENIZER_STEP(group, 3)
 
-static bool HasVectorWalk() { return true; }
-
 /// The vector walk: four vectors of rows in turn. Every row needs
 /// kReadableTailBytes readable bytes after it, and all offsets must be below 2^31.
 static void SplitRowsVector(const Trie<NarrowWord>& trie, const uint8_t* bytes,
                             RowQueue rows) {
-#  if HWY_TARGET == HWY_AVX3_ZEN4
-  // AMD Zen 4 is slow with vectors of 512 bits here, so it gets the AVX-512
-  // instructions with vectors of 256 bits.
-  const hn::CappedTag<uint32_t, 8> d;
-#  else
   const hn::ScalableTag<uint32_t> d;
-#  endif
   const hn::RebindToSigned<decltype(d)> di;
   using V = hn::Vec<decltype(d)>;
   using M = hn::Mask<decltype(d)>;
@@ -845,29 +853,173 @@ static void SplitRowsVector(const Trie<NarrowWord>& trie, const uint8_t* bytes,
 #  undef PARQUET_TOKENIZER_STEP_2
 #  undef PARQUET_TOKENIZER_STEP_3
 
-#else  // an instruction set without a gather
-
-static bool HasVectorWalk() { return false; }
-
-static void SplitRowsVector(const Trie<NarrowWord>& trie, const uint8_t* bytes,
-                            RowQueue rows) {
-  SplitRowsScalar(trie, bytes, rows);
-}
-
-#endif
-
 }  // namespace HWY_NAMESPACE
 }  // namespace parquet::symbol_table
 HWY_AFTER_NAMESPACE();
+#endif  // an instruction set with a gather
 
 // Part 3: the functions of GreedyTokenizer.
 #if HWY_ONCE
 namespace parquet::symbol_table {
 
-HWY_EXPORT(HasVectorWalk);
-HWY_EXPORT(SplitRowsVector);
+namespace {
 
-GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens) {
+/// The vector walk for one instruction set.
+struct VectorWalk {
+  /// Highway's name of the instruction set, for example "AVX2".
+  const char* name;
+  /// Highway's bit of the instruction set in hwy::SupportedTargets().
+  int64_t target;
+  void (*split_rows)(const Trie<NarrowWord>& trie, const uint8_t* bytes, RowQueue rows);
+};
+
+/// The vector walks that this build has, the newest instruction set first.
+/// HWY_TARGETS holds the instruction sets that Part 2 was compiled for, and
+/// N_<name> is the namespace of each.
+const VectorWalk kVectorWalks[] = {
+#  if HWY_TARGETS & HWY_AVX3_SPR
+    {"AVX3_SPR", HWY_AVX3_SPR, &N_AVX3_SPR::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_AVX3_ZEN4
+    {"AVX3_ZEN4", HWY_AVX3_ZEN4, &N_AVX3_ZEN4::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_AVX3_DL
+    {"AVX3_DL", HWY_AVX3_DL, &N_AVX3_DL::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_AVX3
+    {"AVX3", HWY_AVX3, &N_AVX3::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_AVX2
+    {"AVX2", HWY_AVX2, &N_AVX2::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_SVE2_128
+    {"SVE2_128", HWY_SVE2_128, &N_SVE2_128::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_SVE_256
+    {"SVE_256", HWY_SVE_256, &N_SVE_256::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_SVE2
+    {"SVE2", HWY_SVE2, &N_SVE2::SplitRowsVector},
+#  endif
+#  if HWY_TARGETS & HWY_SVE
+    {"SVE", HWY_SVE, &N_SVE::SplitRowsVector},
+#  endif
+    // Ends the list, so that the array is not empty in a build without vector walks.
+    {nullptr, 0, nullptr},
+};
+
+constexpr int kScalarWalk = -1;
+
+/// The index in kVectorWalks of the fastest vector walk that the processor can
+/// run, or kScalarWalk if there is none.
+int FastestVectorWalkOfProcessor() {
+  const int64_t targets_of_processor = hwy::SupportedTargets();
+  int fastest = kScalarWalk;
+  for (int walk = 0; kVectorWalks[walk].name != nullptr; ++walk) {
+    if ((kVectorWalks[walk].target & targets_of_processor) == 0) {
+      continue;
+    }
+    if (fastest == kScalarWalk) {
+      fastest = walk;
+    }
+    // Highway sets HWY_AVX3_ZEN4 only for AMD processors. On those, the AVX2 walk
+    // is as fast as or faster than the AVX-512 walks: measured on Zen 4, where
+    // vectors of 512 bits are 10 to 15% slower, and on Zen 5, where AVX2 is 2 to
+    // 10% faster than AVX-512 with either vector size.
+    if ((targets_of_processor & HWY_AVX3_ZEN4) != 0 &&
+        kVectorWalks[walk].target == HWY_AVX2) {
+      fastest = walk;
+    }
+  }
+  return fastest;
+}
+
+/// A fixed token set and rows for GreedyTokenizer::CheckedVectorWalkOfProcessor():
+/// tokens of up to 16 bytes that share many prefixes, and more rows than a vector
+/// walk has lanes, some of them empty.
+struct SelfCheckInput {
+  std::vector<std::string> tokens;
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+
+  SelfCheckInput() {
+    // A small random number generator with a fixed start, so that the input is
+    // the same in every process.
+    uint32_t state = 12345;
+    const auto next_number = [&state](uint32_t limit) {
+      state = state * 1664525u + 1013904223u;
+      return (state >> 8) % limit;
+    };
+    for (int byte = 0; byte < 256; ++byte) {
+      tokens.emplace_back(1, static_cast<char>(byte));
+    }
+    // Four letters only, so that tokens start with other tokens and match often.
+    for (int i = 0; i < 1500; ++i) {
+      std::string token(2 + next_number(GreedyTokenizer::kMaxTokenLength - 1), 'a');
+      for (char& letter : token) {
+        letter = static_cast<char>('a' + next_number(4));
+      }
+      tokens.push_back(token);
+    }
+    for (int row = 0; row < 600; ++row) {
+      const uint32_t length = next_number(8) == 0 ? 0 : next_number(70);
+      for (uint32_t i = 0; i < length; ++i) {
+        // Sometimes a byte that is in no longer token.
+        bytes.push_back(next_number(40) == 0
+                            ? uint8_t{0xFF}
+                            : static_cast<uint8_t>('a' + next_number(4)));
+      }
+      offsets.push_back(static_cast<uint32_t>(bytes.size()));
+    }
+  }
+};
+
+}  // namespace
+
+int GreedyTokenizer::CheckedVectorWalkOfProcessor() {
+  // Computed once per process. The tokenizers of the check do not come back
+  // here: they are built with the walk they use.
+  static const int checked_walk = [] {
+    const int walk = FastestVectorWalkOfProcessor();
+    if (walk == kScalarWalk) {
+      return kScalarWalk;
+    }
+    const SelfCheckInput input;
+    const std::vector<std::string_view> tokens(input.tokens.begin(), input.tokens.end());
+    const size_t num_rows = input.offsets.size() - 1;
+    std::vector<uint16_t> ids_of_scalar_walk(input.bytes.size());
+    std::vector<uint16_t> ids_of_vector_walk(input.bytes.size());
+    std::vector<uint32_t> counts_of_scalar_walk(num_rows);
+    std::vector<uint32_t> counts_of_vector_walk(num_rows);
+    GreedyTokenizer(tokens, kScalarWalk)
+        .Tokenize(input.bytes.data(), input.bytes.size(), input.offsets.data(), num_rows,
+                  ids_of_scalar_walk.data(), counts_of_scalar_walk.data());
+    GreedyTokenizer(tokens, walk)
+        .Tokenize(input.bytes.data(), input.bytes.size(), input.offsets.data(), num_rows,
+                  ids_of_vector_walk.data(), counts_of_vector_walk.data());
+    bool is_same = counts_of_scalar_walk == counts_of_vector_walk;
+    for (size_t row = 0; is_same && row < num_rows; ++row) {
+      // Only the ids of the tokens of a row are defined, not the room after them.
+      const auto row_ids = ids_of_scalar_walk.begin() + input.offsets[row];
+      is_same = std::equal(row_ids, row_ids + counts_of_scalar_walk[row],
+                           ids_of_vector_walk.begin() + input.offsets[row]);
+    }
+    if (!is_same) {
+      ARROW_LOG(WARNING) << "The " << kVectorWalks[walk].name
+                         << " walk of the symbol table tokenizer splits rows wrongly on "
+                            "this processor. The scalar walk is used instead.";
+      return kScalarWalk;
+    }
+    return walk;
+  }();
+  return checked_walk;
+}
+
+GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens)
+    : GreedyTokenizer(tokens, CheckedVectorWalkOfProcessor()) {}
+
+GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens,
+                                 int vector_walk) {
   if (tokens.size() > 65536) {
     throw ParquetException("Too many tokens for 16 bit token ids");
   }
@@ -884,8 +1036,10 @@ GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens) {
   // still in `path`. A parent is always created before its children.
   std::vector<uint32_t> ids_in_byte_order(tokens.size());
   std::iota(ids_in_byte_order.begin(), ids_in_byte_order.end(), 0);
+  // Of two equal tokens, the one with the higher id comes last and gives the node
+  // its token id.
   const auto is_less = [&](uint32_t left, uint32_t right) {
-    return tokens[left] < tokens[right];
+    return tokens[left] != tokens[right] ? tokens[left] < tokens[right] : left < right;
   };
   if (!std::is_sorted(ids_in_byte_order.begin(), ids_in_byte_order.end(), is_less)) {
     std::sort(ids_in_byte_order.begin(), ids_in_byte_order.end(), is_less);
@@ -985,19 +1139,40 @@ GreedyTokenizer::GreedyTokenizer(const std::vector<std::string_view>& tokens) {
   root_base_ = nodes[0].base;
   if (table_size < NarrowWord::kMaxTableSize) {
     narrow_table_ = MakeTable<NarrowWord>(nodes, table_size);
-    use_vector_walk_ = HWY_DYNAMIC_DISPATCH(HasVectorWalk)();
+    vector_walk_ = vector_walk;
   } else {
     wide_table_ = MakeTable<WideWord>(nodes, table_size);
   }
 }
 
-bool GreedyTokenizer::UseOnlyOneFormForTesting(bool use_vector_walk) {
-  if (use_vector_walk &&
-      (narrow_table_.empty() || !HWY_DYNAMIC_DISPATCH(HasVectorWalk)())) {
-    return false;
+std::vector<std::string> GreedyTokenizer::WalksForTesting() const {
+  std::vector<std::string> names{"scalar"};
+  if (!narrow_table_.empty()) {
+    const int64_t targets_of_processor = hwy::SupportedTargets();
+    for (int walk = 0; kVectorWalks[walk].name != nullptr; ++walk) {
+      if ((kVectorWalks[walk].target & targets_of_processor) != 0) {
+        names.emplace_back(kVectorWalks[walk].name);
+      }
+    }
   }
-  use_vector_walk_ = use_vector_walk;
-  return true;
+  return names;
+}
+
+std::string GreedyTokenizer::WalkForTesting() const {
+  return vector_walk_ == kScalarWalk ? "scalar" : kVectorWalks[vector_walk_].name;
+}
+
+void GreedyTokenizer::UseWalkForTesting(const std::string& name) {
+  const std::vector<std::string> names = WalksForTesting();
+  if (std::find(names.begin(), names.end(), name) == names.end()) {
+    throw ParquetException("The tokenizer has no walk with the name " + name);
+  }
+  vector_walk_ = kScalarWalk;
+  for (int walk = 0; kVectorWalks[walk].name != nullptr; ++walk) {
+    if (name == kVectorWalks[walk].name) {
+      vector_walk_ = walk;
+    }
+  }
 }
 
 const uint16_t* GreedyTokenizer::TokenizeIntoEntries(const uint8_t* bytes,
@@ -1015,9 +1190,14 @@ const uint16_t* GreedyTokenizer::TokenizeIntoEntries(const uint8_t* bytes,
   }
   // The fast walks read up to kReadableTailBytes bytes after a row. The last rows
   // of `bytes` do not have that many bytes after them and are split apart, below.
+  // The same holds for rows that end so close to 2^32 that an offset of a byte
+  // after them does not fit the 32 bit positions of the fast walks.
+  const uint64_t end_of_readable_bytes =
+      std::min<uint64_t>(bytes_size, std::numeric_limits<uint32_t>::max());
   size_t rows_with_readable_tail = num_rows;
   while (rows_with_readable_tail > 0 &&
-         offsets[rows_with_readable_tail] + kReadableTailBytes > bytes_size) {
+         uint64_t{offsets[rows_with_readable_tail]} + kReadableTailBytes >
+             end_of_readable_bytes) {
     --rows_with_readable_tail;
   }
   const RowQueue rows{offsets, rows_with_readable_tail, entries, token_counts};
@@ -1027,10 +1207,10 @@ const uint16_t* GreedyTokenizer::TokenizeIntoEntries(const uint8_t* bytes,
                                 NarrowWord::Make(root_base_, 0, kNotANode)};
     // The vector walk keeps offsets as signed 32 bit numbers.
     const bool can_use_vector_walk =
-        use_vector_walk_ && num_rows > 0 &&
-        offsets[num_rows] + kReadableTailBytes < (uint32_t{1} << 31);
+        vector_walk_ != kScalarWalk && num_rows > 0 &&
+        uint64_t{offsets[num_rows]} + kReadableTailBytes < (uint64_t{1} << 31);
     if (can_use_vector_walk) {
-      HWY_DYNAMIC_DISPATCH(SplitRowsVector)(trie, bytes, rows);
+      kVectorWalks[vector_walk_].split_rows(trie, bytes, rows);
     } else {
       SplitRowsScalar(trie, bytes, rows);
     }
@@ -1067,31 +1247,6 @@ void GreedyTokenizer::Tokenize(const uint8_t* bytes, size_t bytes_size,
       token_ids[row_start + i] = token_of_entry[entries[row_start + i]];
     }
   }
-}
-
-std::vector<std::string> GreedyTokenizer::VectorWalksForTesting() {
-  std::vector<std::string> names;
-  for (const int64_t target : hwy::SupportedAndGeneratedTargets()) {
-    hwy::SetSupportedTargetsForTest(target);
-    if (HWY_DYNAMIC_DISPATCH(HasVectorWalk)()) {
-      names.emplace_back(hwy::TargetName(target));
-    }
-  }
-  hwy::SetSupportedTargetsForTest(0);
-  return names;
-}
-
-void GreedyTokenizer::UseVectorWalkForTesting(const std::string& name) {
-  // Zero means every instruction set of the processor. While one set is forced,
-  // Highway lists only that one, so the choice is taken back first.
-  hwy::SetSupportedTargetsForTest(0);
-  int64_t only_target = 0;
-  for (const int64_t target : hwy::SupportedAndGeneratedTargets()) {
-    if (name == hwy::TargetName(target)) {
-      only_target = target;
-    }
-  }
-  hwy::SetSupportedTargetsForTest(only_target);
 }
 
 }  // namespace parquet::symbol_table
